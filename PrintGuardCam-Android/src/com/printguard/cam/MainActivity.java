@@ -6,6 +6,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -16,16 +17,19 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -51,6 +55,16 @@ public class MainActivity extends Activity implements ServiceConnection {
     private Button btnRotate;
     private Button btnResolution;
     private Button btnToggleServer;
+    private Switch switchStreamingEnabled;
+    private Switch switchHubEnabled;
+    private EditText deviceNameInput;
+    private EditText hubUrlInput;
+    private TextView hubStatusText;
+    private Switch switchAuthEnabled;
+    private EditText authUserInput;
+    private EditText authPassInput;
+    private TextView authStatusText;
+    private Switch switchOctoprintSync;
     private EditText octoprintUrlInput;
     private Button btnPairOctoprint;
     private TextView pairResultText;
@@ -66,6 +80,7 @@ public class MainActivity extends Activity implements ServiceConnection {
         CameraServerService.LocalBinder localBinder = (CameraServerService.LocalBinder) binder;
         cameraService = localBinder.getService();
         serviceBound = true;
+        cameraService.loadConfigFromPrefs();
         updateUiState();
     }
 
@@ -286,16 +301,137 @@ public class MainActivity extends Activity implements ServiceConnection {
         row2.addView(btnToggleServer, btnWeight);
         main.addView(row2);
 
+        SharedPreferences prefs = getSharedPreferences(CameraServerService.PREFS_NAME, Context.MODE_PRIVATE);
+
+        switchStreamingEnabled = new Switch(this);
+        switchStreamingEnabled.setText("Camera Streaming Enabled");
+        switchStreamingEnabled.setTextColor(Color.rgb(220, 230, 245));
+        switchStreamingEnabled.setChecked(prefs.getBoolean(CameraServerService.PREF_STREAMING_ENABLED, true));
+        switchStreamingEnabled.setPadding(dp(4), dp(10), dp(4), dp(4));
+        switchStreamingEnabled.setOnCheckedChangeListener((btn, isChecked) -> {
+            getSharedPreferences(CameraServerService.PREFS_NAME, Context.MODE_PRIVATE).edit()
+                    .putBoolean(CameraServerService.PREF_STREAMING_ENABLED, isChecked)
+                    .apply();
+            if (cameraService != null) {
+                cameraService.setStreamingEnabled(isChecked);
+            }
+            updateUiState();
+        });
+        main.addView(switchStreamingEnabled);
+
+        // PrintCam Multi-Device Hub Card
+        LinearLayout hubCard = createCardLayout();
+
+        TextView hubTitle = new TextView(this);
+        hubTitle.setText("PrintCam Multi-Device Hub");
+        hubTitle.setTextColor(Color.WHITE);
+        hubTitle.setTextSize(16f);
+        hubTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        hubCard.addView(hubTitle);
+
+        switchHubEnabled = new Switch(this);
+        switchHubEnabled.setText("Register & Stream to PrintCam Hub");
+        switchHubEnabled.setTextColor(Color.rgb(220, 230, 245));
+        switchHubEnabled.setChecked(prefs.getBoolean(CameraServerService.PREF_HUB_ENABLED, true));
+        switchHubEnabled.setPadding(0, dp(6), 0, dp(4));
+        hubCard.addView(switchHubEnabled);
+
+        deviceNameInput = new EditText(this);
+        deviceNameInput.setHint("Device Name");
+        deviceNameInput.setText(prefs.getString(CameraServerService.PREF_DEVICE_NAME, Build.MODEL));
+        deviceNameInput.setTextColor(Color.WHITE);
+        deviceNameInput.setHintTextColor(Color.GRAY);
+        deviceNameInput.setSingleLine(true);
+        hubCard.addView(deviceNameInput);
+
+        hubUrlInput = new EditText(this);
+        hubUrlInput.setHint("Hub URL (e.g. https://printcam.deploynext.com)");
+        hubUrlInput.setText(prefs.getString(CameraServerService.PREF_HUB_URL, CameraServerService.DEFAULT_HUB_URL));
+        hubUrlInput.setTextColor(Color.WHITE);
+        hubUrlInput.setHintTextColor(Color.GRAY);
+        hubUrlInput.setSingleLine(true);
+        hubCard.addView(hubUrlInput);
+
+        Button btnSaveHub = createButton("Save Hub Settings", Color.rgb(43, 108, 176));
+        btnSaveHub.setOnClickListener(v -> saveHubSettings(true));
+        hubCard.addView(btnSaveHub);
+
+        switchHubEnabled.setOnCheckedChangeListener((btn, isChecked) -> saveHubSettings(false));
+
+        hubStatusText = new TextView(this);
+        hubStatusText.setText("Waiting for service...");
+        hubStatusText.setTextColor(Color.rgb(160, 210, 255));
+        hubStatusText.setTextSize(13f);
+        hubStatusText.setPadding(0, dp(6), 0, 0);
+        hubCard.addView(hubStatusText);
+
+        main.addView(hubCard);
+
+        // External Access & Password Auth Card
+        LinearLayout authCard = createCardLayout();
+
+        TextView authTitle = new TextView(this);
+        authTitle.setText("External Access & Auth (Cloudflared)");
+        authTitle.setTextColor(Color.WHITE);
+        authTitle.setTextSize(16f);
+        authTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        authCard.addView(authTitle);
+
+        switchAuthEnabled = new Switch(this);
+        switchAuthEnabled.setText("Require HTTP Basic Auth");
+        switchAuthEnabled.setTextColor(Color.rgb(220, 230, 245));
+        switchAuthEnabled.setChecked(prefs.getBoolean(CameraServerService.PREF_AUTH_ENABLED, true));
+        switchAuthEnabled.setPadding(0, dp(6), 0, dp(4));
+        authCard.addView(switchAuthEnabled);
+
+        authUserInput = new EditText(this);
+        authUserInput.setHint("Username");
+        authUserInput.setText(prefs.getString(CameraServerService.PREF_AUTH_USER, CameraServerService.DEFAULT_AUTH_USER));
+        authUserInput.setTextColor(Color.WHITE);
+        authUserInput.setHintTextColor(Color.GRAY);
+        authUserInput.setSingleLine(true);
+        authCard.addView(authUserInput);
+
+        authPassInput = new EditText(this);
+        authPassInput.setHint("Password");
+        authPassInput.setText(prefs.getString(CameraServerService.PREF_AUTH_PASS, CameraServerService.DEFAULT_AUTH_PASS));
+        authPassInput.setTextColor(Color.WHITE);
+        authPassInput.setHintTextColor(Color.GRAY);
+        authPassInput.setSingleLine(true);
+        authPassInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        authCard.addView(authPassInput);
+
+        CheckBox checkShowPass = new CheckBox(this);
+        checkShowPass.setText("Show password");
+        checkShowPass.setTextColor(Color.rgb(180, 195, 215));
+        checkShowPass.setOnCheckedChangeListener((btn, isChecked) -> {
+            int sel = authPassInput.getSelectionEnd();
+            authPassInput.setInputType(isChecked
+                    ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+                    : (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD));
+            if (sel >= 0) {
+                authPassInput.setSelection(Math.min(sel, authPassInput.getText().length()));
+            }
+        });
+        authCard.addView(checkShowPass);
+
+        Button btnSaveAuth = createButton("Save Auth Settings", Color.rgb(46, 134, 95));
+        btnSaveAuth.setOnClickListener(v -> saveAuthSettings(true));
+        authCard.addView(btnSaveAuth);
+
+        switchAuthEnabled.setOnCheckedChangeListener((btn, isChecked) -> saveAuthSettings(false));
+
+        authStatusText = new TextView(this);
+        authStatusText.setTextColor(Color.rgb(160, 210, 255));
+        authStatusText.setTextSize(13f);
+        authStatusText.setPadding(0, dp(6), 0, 0);
+        authCard.addView(authStatusText);
+        refreshAuthStatusText();
+
+        main.addView(authCard);
+
         // OctoPrint Auto-Pairing Card
-        LinearLayout pairCard = new LinearLayout(this);
-        pairCard.setOrientation(LinearLayout.VERTICAL);
-        pairCard.setBackgroundColor(Color.rgb(28, 33, 44));
-        pairCard.setPadding(dp(12), dp(12), dp(12), dp(12));
-        LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        cardParams.topMargin = dp(14);
-        pairCard.setLayoutParams(cardParams);
+        LinearLayout pairCard = createCardLayout();
 
         TextView pairTitle = new TextView(this);
         pairTitle.setText("Connect to OctoPrint PrintGuard");
@@ -304,14 +440,22 @@ public class MainActivity extends Activity implements ServiceConnection {
         pairTitle.setTypeface(Typeface.DEFAULT_BOLD);
         pairCard.addView(pairTitle);
 
+        boolean syncEnabled = prefs.getBoolean(CameraServerService.PREF_OCTOPRINT_SYNC_ENABLED, false);
+        switchOctoprintSync = new Switch(this);
+        switchOctoprintSync.setText("Auto-poll & upload photos to OctoPrint");
+        switchOctoprintSync.setTextColor(Color.rgb(220, 230, 245));
+        switchOctoprintSync.setChecked(syncEnabled);
+        switchOctoprintSync.setPadding(0, dp(6), 0, dp(4));
+        pairCard.addView(switchOctoprintSync);
+
         octoprintUrlInput = new EditText(this);
-        octoprintUrlInput.setText("http://192.168.0.20");
+        octoprintUrlInput.setText(prefs.getString(CameraServerService.PREF_OCTOPRINT_URL, CameraServerService.DEFAULT_OCTOPRINT_URL));
         octoprintUrlInput.setTextColor(Color.WHITE);
         octoprintUrlInput.setHintTextColor(Color.GRAY);
         octoprintUrlInput.setSingleLine(true);
         pairCard.addView(octoprintUrlInput);
 
-        btnPairOctoprint = createButton("One-Tap Pair with OctoPrint (192.168.0.20)", Color.rgb(43, 108, 176));
+        btnPairOctoprint = createButton("Pair & Enable OctoPrint Sync", Color.rgb(43, 108, 176));
         btnPairOctoprint.setOnClickListener(v -> pairWithOctoPrint());
         pairCard.addView(btnPairOctoprint);
 
@@ -320,6 +464,9 @@ public class MainActivity extends Activity implements ServiceConnection {
         pairResultText.setTextSize(13f);
         pairResultText.setPadding(0, dp(6), 0, 0);
         pairCard.addView(pairResultText);
+
+        switchOctoprintSync.setOnCheckedChangeListener((btn, isChecked) -> applyOctoprintSyncSetting(isChecked));
+        updateOctoprintIdleText(syncEnabled);
 
         main.addView(pairCard);
         scrollView.addView(main);
@@ -343,6 +490,113 @@ public class MainActivity extends Activity implements ServiceConnection {
         ));
 
         return rootFrame;
+    }
+
+    private LinearLayout createCardLayout() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackgroundColor(Color.rgb(28, 33, 44));
+        card.setPadding(dp(12), dp(12), dp(12), dp(12));
+        LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        cardParams.topMargin = dp(14);
+        card.setLayoutParams(cardParams);
+        return card;
+    }
+
+    private void saveHubSettings(boolean showToast) {
+        boolean enabled = switchHubEnabled.isChecked();
+        String url = hubUrlInput.getText().toString().trim().replaceAll("/+$", "");
+        String name = deviceNameInput.getText().toString().trim();
+        if (url.isEmpty()) {
+            url = CameraServerService.DEFAULT_HUB_URL;
+            hubUrlInput.setText(url);
+        }
+        if (name.isEmpty()) {
+            name = Build.MODEL;
+            deviceNameInput.setText(name);
+        }
+        getSharedPreferences(CameraServerService.PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putBoolean(CameraServerService.PREF_HUB_ENABLED, enabled)
+                .putString(CameraServerService.PREF_HUB_URL, url)
+                .putString(CameraServerService.PREF_DEVICE_NAME, name)
+                .apply();
+        if (cameraService != null) {
+            cameraService.setHubConfig(enabled, url, name);
+        }
+        updateUiState();
+        if (showToast) {
+            Toast.makeText(this, "Hub settings saved.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void saveAuthSettings(boolean showToast) {
+        boolean enabled = switchAuthEnabled.isChecked();
+        String user = authUserInput.getText().toString().trim();
+        String pass = authPassInput.getText().toString();
+        if (enabled && (user.isEmpty() || pass.isEmpty())) {
+            Toast.makeText(this, "Username and password cannot be empty when auth is enabled.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (user.isEmpty()) {
+            user = CameraServerService.DEFAULT_AUTH_USER;
+            authUserInput.setText(user);
+        }
+        if (pass.isEmpty()) {
+            pass = CameraServerService.DEFAULT_AUTH_PASS;
+            authPassInput.setText(pass);
+        }
+        getSharedPreferences(CameraServerService.PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putBoolean(CameraServerService.PREF_AUTH_ENABLED, enabled)
+                .putString(CameraServerService.PREF_AUTH_USER, user)
+                .putString(CameraServerService.PREF_AUTH_PASS, pass)
+                .apply();
+        if (cameraService != null) {
+            cameraService.updateAuthConfig(enabled, user, pass);
+        }
+        refreshAuthStatusText();
+        updateUiState();
+        if (showToast) {
+            Toast.makeText(this, "Auth settings saved.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void refreshAuthStatusText() {
+        boolean enabled = switchAuthEnabled.isChecked();
+        String user = authUserInput.getText().toString().trim();
+        if (enabled) {
+            authStatusText.setText("Protected with HTTP Basic Auth (user: " + user + ")");
+            authStatusText.setTextColor(Color.rgb(88, 214, 141));
+        } else {
+            authStatusText.setText("Warning: Auth is disabled (open to network)");
+            authStatusText.setTextColor(Color.rgb(245, 176, 65));
+        }
+    }
+
+    private void applyOctoprintSyncSetting(boolean enabled) {
+        String baseUrl = octoprintUrlInput.getText().toString().trim().replaceAll("/+$", "");
+        if (baseUrl.isEmpty()) {
+            baseUrl = CameraServerService.DEFAULT_OCTOPRINT_URL;
+            octoprintUrlInput.setText(baseUrl);
+        }
+        getSharedPreferences(CameraServerService.PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putBoolean(CameraServerService.PREF_OCTOPRINT_SYNC_ENABLED, enabled)
+                .putString(CameraServerService.PREF_OCTOPRINT_URL, baseUrl)
+                .apply();
+        if (cameraService != null) {
+            cameraService.setOctoprintConfig(enabled, baseUrl);
+        }
+        updateOctoprintIdleText(enabled);
+    }
+
+    private void updateOctoprintIdleText(boolean enabled) {
+        String baseUrl = octoprintUrlInput.getText().toString().trim();
+        if (enabled) {
+            pairResultText.setText("Auto-polling enabled for " + baseUrl);
+        } else {
+            pairResultText.setText("Auto-polling is OFF (no traffic sent to " + baseUrl + ")");
+        }
     }
 
     private Button createButton(String label, int bgColor) {
@@ -370,20 +624,34 @@ public class MainActivity extends Activity implements ServiceConnection {
     private void updateUiState() {
         String ip = CameraServerService.getLocalIpAddress(this);
         int port = CameraServerService.DEFAULT_PORT;
+        boolean authOn = cameraService != null
+                ? cameraService.isAuthEnabled()
+                : switchAuthEnabled.isChecked();
+        String authState = authOn
+                ? "ON (user: " + (cameraService != null ? cameraService.getAuthUser() : authUserInput.getText().toString().trim()) + ")"
+                : "OFF (open)";
         urlsText.setText(
-                "Stream:   http://" + ip + ":" + port + "/?action=stream\n"
+                "Web/Cam:  http://" + ip + ":" + port + "/\n"
+                + "Stream:   http://" + ip + ":" + port + "/?action=stream\n"
                 + "Snapshot: http://" + ip + ":" + port + "/?action=snapshot\n"
-                + "Torch:    http://" + ip + ":" + port + "/torch?state=toggle"
+                + "Auth:     " + authState
         );
 
         if (cameraService != null && cameraService.isStreaming()) {
             int w = cameraService.getPreviewWidth();
             int h = cameraService.getPreviewHeight();
-            statusText.setText(
-                    "● LIVE (" + w + "×" + h + ") | Shots: " + cameraService.getTriggeredCapturesCount()
-                    + " | Frames: " + cameraService.getFrameCount()
-            );
-            statusText.setTextColor(Color.rgb(88, 214, 141));
+            if (cameraService.isEffectiveStreaming()) {
+                statusText.setText(
+                        "● LIVE (" + w + "×" + h + ") | Shots: " + cameraService.getTriggeredCapturesCount()
+                        + " | Frames: " + cameraService.getFrameCount()
+                );
+                statusText.setTextColor(Color.rgb(88, 214, 141));
+            } else {
+                String reason = !cameraService.isStreamingEnabled() ? "disabled on phone" : "disabled in PrintCam web UI";
+                statusText.setText("◐ STREAM PAUSED (" + reason + ")");
+                statusText.setTextColor(Color.rgb(245, 176, 65));
+            }
+            hubStatusText.setText("Hub: " + cameraService.getHubStatusMessage());
             btnToggleServer.setText("Stop Server");
             btnToggleServer.setBackgroundColor(Color.rgb(180, 50, 50));
             boolean torch = cameraService.isTorchEnabled();
@@ -394,6 +662,7 @@ public class MainActivity extends Activity implements ServiceConnection {
         } else {
             statusText.setText("○ STOPPED");
             statusText.setTextColor(Color.rgb(235, 110, 110));
+            hubStatusText.setText("Hub: Server stopped");
             btnToggleServer.setText("Start Server");
             btnToggleServer.setBackgroundColor(Color.rgb(46, 160, 67));
         }
@@ -401,8 +670,9 @@ public class MainActivity extends Activity implements ServiceConnection {
 
     private void pairWithOctoPrint() {
         final String baseUrl = octoprintUrlInput.getText().toString().trim().replaceAll("/+$", "");
-        if (cameraService != null) {
-            cameraService.setOctoprintBaseUrl(baseUrl);
+        if (baseUrl.isEmpty()) {
+            pairResultText.setText("Enter a valid OctoPrint URL first.");
+            return;
         }
         final String phoneIp = CameraServerService.getLocalIpAddress(this);
         final int port = CameraServerService.DEFAULT_PORT;
@@ -440,7 +710,16 @@ public class MainActivity extends Activity implements ServiceConnection {
                 final String msg = code == 200
                         ? "✓ Paired! OctoPrint PrintGuard is now connected to http://" + phoneIp + ":" + port
                         : "HTTP " + code + ": " + sb.toString();
-                uiHandler.post(() -> pairResultText.setText(msg));
+                uiHandler.post(() -> {
+                    if (code == 200) {
+                        if (!switchOctoprintSync.isChecked()) {
+                            switchOctoprintSync.setChecked(true);
+                        } else {
+                            applyOctoprintSyncSetting(true);
+                        }
+                    }
+                    pairResultText.setText(msg);
+                });
             } catch (final Exception e) {
                 uiHandler.post(() -> pairResultText.setText("Connection failed: " + e.getMessage()));
             }
