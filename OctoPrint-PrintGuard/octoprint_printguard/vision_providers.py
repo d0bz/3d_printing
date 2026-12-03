@@ -90,10 +90,11 @@ When multiple images are provided:
 - The final image is always the live camera snapshot(s) of the print bed.
 
 CRITICAL ANTI-FALSE-POSITIVE RULES:
-- Do NOT confuse 3D printer hardware (frame rails, belts, wiring, hotend cables, build plate text/grid, or the left-edge prime/purge line) with "spaghetti".
+- Do NOT confuse 3D printer hardware (frame rails, belts, thick sleeved/bundled wire looms, corrugated cable harnesses, PTFE Bowden tubes, build plate text/grid, or the left-edge prime/purge line) with "spaghetti" or "filament_runout".
 - Do NOT confuse normal geometric infill (grid/gyroid/lines) or clean layer walls with "spaghetti".
 - Only score "spaghetti" > 0.25 if you clearly see chaotic, unattached, tangled loops/strands of extruded plastic piling up randomly or hanging in mid-air.
-- If the printer is not currently printing or the bed matches the expected state for the current Z height, return status="ok" and sub_scores near 0.0.
+- DO carefully distinguish a thin single loose/coiled/curling filament strand or free filament tail above/beside the extruder from thick bundled cable harnesses — a thin loose loop or dangling filament end above the extruder IS a real "filament_runout" hazard even when the printed part on the bed still looks clean!
+- If the printer is not currently printing or both the bed and filament feed path look normal for the current Z height, return status="ok" and sub_scores near 0.0.
 
 Specifically inspect for these failure modes:
 1. "no_extrusion": Filament is not coming out of the nozzle (air printing, clogged nozzle, or part height on the bed is much shorter than the Expected G-Code Model at Current Z). Look for a visible gap between the nozzle tip and the top of the printed part.
@@ -101,20 +102,22 @@ Specifically inspect for these failure modes:
 3. "spaghetti": Extruded filament is forming chaotic, tangled, unattached spaghetti strands in mid-air or around the model instead of structured layers matching the G-code model.
 4. "layer_shift": The upper layers of the print are horizontally offset/shifted relative to the lower layers compared to the Expected G-Code Model.
 5. "nozzle_blob": A large molten blob/mass of plastic is accumulating around the hotend/nozzle block.
+6. "filament_runout": Inspect the filament feed path ABOVE and entering the extruder/toolhead (not just the print bed). Look for loose, unspooled, coiled/looping, slack, kinked, or detached thin filament strands curling above or beside the extruder, a visible free/cut tail end of filament about to run out, missing filament at the extruder inlet, or an empty/tangled spool feed. Even if the printed part on the bed currently looks clean, flag loose/coiled/slack feed or a detached filament tail as "filament_runout" (score >= 0.70 and status="failure" when a loose coil/loop or free tail end indicates imminent runout or tangle; score 0.50-0.69 and status="warning" for minor slack).
 
 Respond ONLY with a valid JSON object matching this exact schema:
 {
   "status": "ok" | "warning" | "failure",
   "confidence": <float between 0.0 and 1.0 indicating confidence in failure/warning, or 0.0 if ok>,
-  "failure_types": [<list of detected failure type strings from: "no_extrusion", "bed_detachment", "spaghetti", "layer_shift", "nozzle_blob">],
+  "failure_types": [<list of detected failure type strings from: "no_extrusion", "bed_detachment", "spaghetti", "layer_shift", "nozzle_blob", "filament_runout">],
   "sub_scores": {
     "no_extrusion": <float 0.0 to 1.0>,
     "bed_detachment": <float 0.0 to 1.0>,
     "spaghetti": <float 0.0 to 1.0>,
     "layer_shift": <float 0.0 to 1.0>,
-    "nozzle_blob": <float 0.0 to 1.0>
+    "nozzle_blob": <float 0.0 to 1.0>,
+    "filament_runout": <float 0.0 to 1.0>
   },
-  "explanation": "<concise 1-2 sentence explanation comparing what is on the bed with the expected G-code model at current Z>",
+  "explanation": "<concise 1-2 sentence explanation comparing the print bed against the expected G-code model AND noting any loose/coiled/empty filament feed above the extruder>",
   "bounding_boxes": [
     {
       "x_min": <float 0.0 to 1.0>,
@@ -129,7 +132,9 @@ Respond ONLY with a valid JSON object matching this exact schema:
 
 
 def build_user_prompt(context: Optional[PrinterContext] = None, local_hint: Optional[DetectionResult] = None) -> str:
-    lines = ["Inspect the 3D printer camera frame(s) and compare the print bed against the expected G-code model state."]
+    lines = [
+        "Inspect the 3D printer camera frame(s): compare the print bed against the expected G-code model state AND inspect the upper filament feed path entering the extruder for loose, coiled, or running-out filament."
+    ]
     if context:
         telemetry = [f"Printing active: {'YES' if context.is_printing else 'NO (Idle/Standby)'}"]
         if context.filename:
@@ -157,10 +162,15 @@ def build_user_prompt(context: Optional[PrinterContext] = None, local_hint: Opti
         if context.capture_note:
             lines.append("Camera Frame Note: " + context.capture_note)
 
-    if local_hint and (local_hint.sub_scores.no_extrusion >= 0.45 or local_hint.sub_scores.bed_detachment >= 0.45):
+    if local_hint and (
+        local_hint.sub_scores.no_extrusion >= 0.45
+        or local_hint.sub_scores.bed_detachment >= 0.45
+        or local_hint.sub_scores.filament_runout >= 0.35
+    ):
         lines.append(
             f"Local Geometry Check Note: no_extrusion={local_hint.sub_scores.no_extrusion:.2f}, "
-            f"bed_detachment={local_hint.sub_scores.bed_detachment:.2f} ({local_hint.explanation})"
+            f"bed_detachment={local_hint.sub_scores.bed_detachment:.2f}, "
+            f"filament_runout={local_hint.sub_scores.filament_runout:.2f} ({local_hint.explanation})"
         )
     return "\n".join(lines)
 
@@ -195,6 +205,7 @@ def parse_vision_json(raw_text: str) -> DetectionResult:
         spaghetti=float(raw_scores.get("spaghetti", 0.0)),
         layer_shift=float(raw_scores.get("layer_shift", 0.0)),
         nozzle_blob=float(raw_scores.get("nozzle_blob", 0.0)),
+        filament_runout=float(raw_scores.get("filament_runout", 0.0)),
     )
 
     confidence = float(data.get("confidence", 0.0))
@@ -205,6 +216,7 @@ def parse_vision_json(raw_text: str) -> DetectionResult:
             sub_scores.spaghetti,
             sub_scores.layer_shift,
             sub_scores.nozzle_blob,
+            sub_scores.filament_runout,
         )
 
     bboxes: List[BoundingBox] = []

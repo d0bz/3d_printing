@@ -46,6 +46,22 @@ def decode_image_to_rgb(image_bytes: bytes, target_size: Tuple[int, int] = (320,
         return np.asarray(rgb, dtype=np.uint8)
 
 
+def decode_image_to_gray_aspect(image_bytes: bytes, max_dim: int = 640) -> np.ndarray:
+    """Decode raw JPEG/PNG bytes into an aspect-ratio-preserving uint8 grayscale array."""
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        gray_arr = np.asarray(img.convert("L"), dtype=np.uint8)
+    h, w = gray_arr.shape
+    scale = min(1.0, float(max_dim) / max(1, max(w, h)))
+    if scale < 1.0:
+        new_w = max(1, int(round(w * scale)))
+        new_h = max(1, int(round(h * scale)))
+        if HAS_CV2:
+            return cv2.resize(gray_arr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        resample = getattr(Image, "Resampling", Image).LANCZOS
+        return np.asarray(Image.fromarray(gray_arr).resize((new_w, new_h), resample), dtype=np.uint8)
+    return gray_arr
+
+
 def rgb_to_gray(rgb: np.ndarray) -> np.ndarray:
     """Convert RGB uint8 array to float32 grayscale [0.0 - 255.0]."""
     return (
@@ -90,6 +106,8 @@ class LocalCVDetector:
          Measures chaotic multi-directional thin strand density & edge orientation entropy.
       4. Nozzle Blob (`nozzle_blob`):
          Detects abnormal dense mass accumulation in the upper toolhead/nozzle region.
+      5. Filament Runout / Loose Feed (`filament_runout`):
+         Detects loose, unspooled, or coiled thin filament loops in the upper feed path above the extruder.
     """
 
     def __init__(
@@ -107,6 +125,7 @@ class LocalCVDetector:
 
         # State across print frames
         self._baseline_bed_frame: Optional[np.ndarray] = None
+        self._baseline_upper_gray: Optional[np.ndarray] = None
         self._reference_frame: Optional[np.ndarray] = None
         self._reference_z: Optional[float] = None
         self._reference_top_y: Optional[float] = None
@@ -128,6 +147,7 @@ class LocalCVDetector:
     def reset_state(self) -> None:
         """Reset inter-frame print tracking state (call when a new print starts)."""
         self._baseline_bed_frame = None
+        self._baseline_upper_gray = None
         self._reference_frame = None
         self._reference_z = None
         self._reference_top_y = None
@@ -192,11 +212,20 @@ class LocalCVDetector:
         if blob_note:
             notes.append(blob_note)
 
+        # 5. Upper Filament Feed / Loose Coil / Imminent Runout Detection
+        upper_gray = decode_image_to_gray_aspect(current_jpeg)
+        runout_score, runout_box, runout_note = self._detect_filament_runout(upper_gray)
+        if runout_box and runout_score >= self.warning_threshold:
+            bboxes.append(runout_box)
+        if runout_note:
+            notes.append(runout_note)
+
         # Apply user sensitivity multiplier
         spaghetti_score = min(1.0, spaghetti_score * self.sensitivity)
         bed_score = min(1.0, bed_score * self.sensitivity)
         no_ext_score = min(1.0, no_ext_score * self.sensitivity)
         blob_score = min(1.0, blob_score * self.sensitivity)
+        runout_score = min(1.0, runout_score * self.sensitivity)
 
         sub_scores = SubScores(
             no_extrusion=no_ext_score,
@@ -204,6 +233,7 @@ class LocalCVDetector:
             spaghetti=spaghetti_score,
             layer_shift=0.0,
             nozzle_blob=blob_score,
+            filament_runout=runout_score,
         )
 
         score_map = {
@@ -211,6 +241,7 @@ class LocalCVDetector:
             FailureType.BED_DETACHMENT.value: bed_score,
             FailureType.SPAGHETTI.value: spaghetti_score,
             FailureType.NOZZLE_BLOB.value: blob_score,
+            FailureType.FILAMENT_RUNOUT.value: runout_score,
         }
 
         failure_types = [
@@ -226,6 +257,8 @@ class LocalCVDetector:
             status = DetectionStatus.OK
             if self._baseline_bed_frame is None:
                 self._baseline_bed_frame = gray.copy()
+            if self._baseline_upper_gray is None:
+                self._baseline_upper_gray = upper_gray.copy()
 
         if not notes:
             explanation = "Local CV check passed: normal layer structure and bed adhesion."
@@ -560,6 +593,207 @@ class LocalCVDetector:
         # Keep conservative so normal toolhead shrouds don't false-trigger
         return 0.0, None, ""
 
+    def _detect_filament_runout(
+        self,
+        upper_gray: np.ndarray,
+    ) -> Tuple[float, Optional[BoundingBox], str]:
+        """
+        Detect loose, unspooled, or coiled thin filament loops in the upper feed path
+        above the extruder (y: 4%..44%, x: 8%..92%).
+
+        Uses morphological black-hat / top-hat filtering (which suppresses thick cable
+        harnesses and isolates thin 1.75mm filament strands) combined with Hough circle
+        arc verification, hollow-interior cleanliness, and strand intensity consistency.
+        """
+        if not HAS_CV2 or upper_gray.size == 0:
+            return 0.0, None, ""
+
+        gh, gw = upper_gray.shape
+        if gh < 60 or gw < 60:
+            return 0.0, None, ""
+
+        y0, y1 = int(gh * 0.04), int(gh * 0.44)
+        x0, x1 = int(gw * 0.08), int(gw * 0.92)
+        roi = upper_gray[y0:y1, x0:x1]
+        rh, rw = roi.shape
+        if rh < 32 or rw < 32:
+            return 0.0, None, ""
+
+        base_roi: Optional[np.ndarray] = None
+        if (
+            self._baseline_upper_gray is not None
+            and self._baseline_upper_gray.shape == upper_gray.shape
+        ):
+            base_roi = self._baseline_upper_gray[y0:y1, x0:x1]
+
+        min_dim = min(gh, gw)
+        k_size = max(5, int(round(min_dim * 0.018)) | 1)
+        k_thin = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
+        bh = cv2.morphologyEx(roi, cv2.MORPH_BLACKHAT, k_thin)
+        th = cv2.morphologyEx(roi, cv2.MORPH_TOPHAT, k_thin)
+        edges = cv2.Canny(cv2.GaussianBlur(roi, (3, 3), 0.8), 45, 130)
+
+        min_r = max(16, int(min_dim * 0.09))
+        max_r = max(36, int(min_dim * 0.26))
+        if max_r <= min_r:
+            return 0.0, None, ""
+
+        angles = np.linspace(0.0, 2.0 * np.pi, 72, endpoint=False)
+        cos_a = np.cos(angles)
+        sin_a = np.sin(angles)
+
+        blur_roi = cv2.GaussianBlur(roi, (5, 5), 1.2)
+        circles_roi = cv2.HoughCircles(
+            blur_roi,
+            cv2.HOUGH_GRADIENT,
+            dp=1.2,
+            minDist=max(10, min_r // 2),
+            param1=75,
+            param2=28,
+            minRadius=min_r,
+            maxRadius=max_r,
+        )
+
+        best_score = 0.0
+        best_box: Optional[BoundingBox] = None
+
+        for ridge in (bh, th):
+            src = cv2.GaussianBlur(ridge, (5, 5), 1.0)
+            circles_ridge = cv2.HoughCircles(
+                src,
+                cv2.HOUGH_GRADIENT,
+                dp=1.2,
+                minDist=max(10, min_r // 2),
+                param1=60,
+                param2=22,
+                minRadius=min_r,
+                maxRadius=max_r,
+            )
+
+            all_circles: List[Tuple[float, float, float]] = []
+            if circles_ridge is not None:
+                all_circles.extend((float(c[0]), float(c[1]), float(c[2])) for c in circles_ridge[0])
+            if circles_roi is not None:
+                all_circles.extend((float(c[0]), float(c[1]), float(c[2])) for c in circles_roi[0])
+
+            for cx, cy, r in all_circles:
+                if (
+                    cx - r * 0.85 < 0
+                    or cx + r * 0.85 >= rw
+                    or cy - r * 0.85 < 0
+                    or cy + r * 0.85 >= rh
+                ):
+                    continue
+
+                best_ring = np.zeros(72, dtype=np.float32)
+                best_gray = np.zeros(72, dtype=np.float32)
+                best_px = np.zeros(72, dtype=np.int32)
+                best_py = np.zeros(72, dtype=np.int32)
+                for dr in (-2, -1, 0, 1, 2):
+                    px = np.clip(np.round(cx + (r + dr) * cos_a).astype(np.int32), 0, rw - 1)
+                    py = np.clip(np.round(cy + (r + dr) * sin_a).astype(np.int32), 0, rh - 1)
+                    vals = ridge[py, px].astype(np.float32)
+                    better = vals > best_ring
+                    best_ring = np.where(better, vals, best_ring)
+                    best_gray = np.where(better, roi[py, px].astype(np.float32), best_gray)
+                    best_px = np.where(better, px, best_px)
+                    best_py = np.where(better, py, best_py)
+
+                ring_hits = best_ring > 12.0
+                ring_cov = float(np.mean(ring_hits))
+                if ring_cov < 0.52:
+                    continue
+
+                # If we have a verified-clean baseline, ignore static circular hardware
+                if base_roi is not None:
+                    hit_diff = np.abs(
+                        roi[best_py[ring_hits], best_px[ring_hits]].astype(np.float32)
+                        - base_roi[best_py[ring_hits], best_px[ring_hits]].astype(np.float32)
+                    )
+                    if float(np.mean(hit_diff > 14.0)) < 0.25:
+                        continue
+
+                # Longest contiguous arc around the circle (bridging single-bin gaps)
+                hits2 = np.concatenate([ring_hits, ring_hits])
+                bridged = hits2.copy()
+                for idx in range(1, len(bridged) - 1):
+                    if not bridged[idx] and bridged[idx - 1] and bridged[idx + 1]:
+                        bridged[idx] = True
+                max_run = 0
+                cur_run = 0
+                for val in bridged:
+                    if val:
+                        cur_run += 1
+                        if cur_run > max_run:
+                            max_run = cur_run
+                    else:
+                        cur_run = 0
+                max_arc_frac = min(1.0, max_run / 72.0)
+                if max_arc_frac < 0.40:
+                    continue
+
+                # Hollow interior check (both thin ridges and general Canny edges)
+                inner_ridge_vals = []
+                inner_edge_vals = []
+                for frac in (0.30, 0.55):
+                    ix = np.clip(np.round(cx + (r * frac) * cos_a).astype(np.int32), 0, rw - 1)
+                    iy = np.clip(np.round(cy + (r * frac) * sin_a).astype(np.int32), 0, rh - 1)
+                    inner_ridge_vals.append(ridge[iy, ix] > 12.0)
+                    inner_edge_vals.append(edges[iy, ix] > 0)
+                inner_cov = float(np.mean(np.concatenate(inner_ridge_vals)))
+                inner_edge = float(np.mean(np.concatenate(inner_edge_vals)))
+                if inner_cov > 0.16 or inner_edge > 0.14:
+                    continue
+
+                # Clean exterior band check
+                ext_offset = max(5.0, k_size * 1.1)
+                ex = np.clip(np.round(cx + (r + ext_offset) * cos_a).astype(np.int32), 0, rw - 1)
+                ey = np.clip(np.round(cy + (r + ext_offset) * sin_a).astype(np.int32), 0, rh - 1)
+                outer_cov = float(np.mean(ridge[ey, ex] > 12.0))
+                if outer_cov > 0.25:
+                    continue
+
+                # Intensity consistency along the thin strand
+                gray_std = float(np.std(best_gray[ring_hits]))
+                if gray_std > 45.0:
+                    continue
+
+                hollow_ratio = ring_cov / max(0.04, inner_cov)
+                iso_ratio = ring_cov / max(0.04, outer_cov)
+                if hollow_ratio < 3.2 or iso_ratio < 2.2:
+                    continue
+
+                score = float(
+                    min(
+                        0.85,
+                        0.55
+                        + 0.25 * min(1.0, (ring_cov - 0.50) / 0.30)
+                        + 0.15 * min(1.0, (hollow_ratio - 3.0) / 4.0),
+                    )
+                )
+                if score > best_score:
+                    best_score = score
+                    bx_min = max(0.0, (x0 + cx - r) / float(gw))
+                    by_min = max(0.0, (y0 + cy - r) / float(gh))
+                    bx_max = min(1.0, (x0 + cx + r) / float(gw))
+                    by_max = min(1.0, (y0 + cy + r) / float(gh))
+                    best_box = BoundingBox(
+                        x_min=bx_min,
+                        y_min=by_min,
+                        x_max=bx_max,
+                        y_max=by_max,
+                        label=FailureType.FILAMENT_RUNOUT.value,
+                        confidence=score,
+                    )
+
+        if best_score >= self.warning_threshold and best_box is not None:
+            note = (
+                f"Loose or coiled filament loop detected in upper feed path above extruder "
+                f"(possible imminent runout / tangle, score {best_score:.2f})."
+            )
+            return best_score, best_box, note
+        return 0.0, None, ""
+
     def _run_onnx_inference(
         self, rgb: np.ndarray
     ) -> Tuple[float, List[BoundingBox]]:
@@ -732,6 +966,7 @@ class HybridDetector:
             spaghetti=_fuse(ai_res.sub_scores.spaghetti, local_res.sub_scores.spaghetti),
             layer_shift=ai_res.sub_scores.layer_shift,
             nozzle_blob=_fuse(ai_res.sub_scores.nozzle_blob, local_res.sub_scores.nozzle_blob),
+            filament_runout=_fuse(ai_res.sub_scores.filament_runout, local_res.sub_scores.filament_runout),
         )
 
         score_map = {
@@ -740,6 +975,7 @@ class HybridDetector:
             FailureType.SPAGHETTI.value: merged_scores.spaghetti,
             FailureType.LAYER_SHIFT.value: merged_scores.layer_shift,
             FailureType.NOZZLE_BLOB.value: merged_scores.nozzle_blob,
+            FailureType.FILAMENT_RUNOUT.value: merged_scores.filament_runout,
         }
         combined_conf = max(
             ai_res.confidence if ai_res.status != DetectionStatus.OK else 0.0,
@@ -783,13 +1019,21 @@ class HybridDetector:
         result: DetectionResult,
     ) -> None:
         """Keep an earlier healthy reference frame so Vision AI can compare Z growth & bed shift."""
-        if result.status == DetectionStatus.OK and self.local_detector._baseline_bed_frame is None:
-            try:
-                self.local_detector._baseline_bed_frame = rgb_to_gray(
-                    decode_image_to_rgb(current_jpeg)
-                )
-            except Exception:
-                pass
+        if result.status == DetectionStatus.OK:
+            if self.local_detector._baseline_bed_frame is None:
+                try:
+                    self.local_detector._baseline_bed_frame = rgb_to_gray(
+                        decode_image_to_rgb(current_jpeg)
+                    )
+                except Exception:
+                    pass
+            if self.local_detector._baseline_upper_gray is None:
+                try:
+                    self.local_detector._baseline_upper_gray = decode_image_to_gray_aspect(
+                        current_jpeg
+                    )
+                except Exception:
+                    pass
 
         if self._reference_jpeg is None:
             self._reference_jpeg = current_jpeg

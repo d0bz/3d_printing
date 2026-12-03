@@ -926,3 +926,130 @@ def test_overlay_with_moving_bed_shadow_renders(tmp_path):
     st = analyzer.get_expected_state("p.gcode", current_z=0.2, is_printing=True, overlay=overlay)
     with Image.open(io.BytesIO(st.reference_jpeg)) as img:
         assert img.size == (640, 480)
+
+
+def _make_loose_filament_loop_jpeg(with_loop: bool = True) -> bytes:
+    """Create a synthetic portrait printer snapshot with an optional loose filament coil above the extruder."""
+    img = Image.new("RGB", (480, 853), color=(155, 160, 165))
+    draw = ImageDraw.Draw(img)
+    # Print bed and clean printed part in the lower half
+    draw.rectangle([40, 440, 440, 560], fill=(70, 72, 75))
+    draw.rectangle([165, 420, 315, 480], fill=(35, 38, 42))
+    # Extruder carriage block in the upper-right
+    draw.rectangle([250, 210, 360, 290], fill=(210, 110, 60))
+    if with_loop:
+        # Thin dark loose filament coil looping above/left of the extruder
+        draw.ellipse([135, 140, 275, 280], outline=(25, 25, 28), width=3)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
+def test_local_cv_detects_loose_filament_loop():
+    detector = LocalCVDetector(warning_threshold=0.45, failure_threshold=0.70)
+    clean_frame = _make_loose_filament_loop_jpeg(with_loop=False)
+    res_clean = detector.analyze(clean_frame, PrinterContext(is_printing=True, current_z=20.0))
+    assert res_clean.status == DetectionStatus.OK
+    assert res_clean.sub_scores.filament_runout == 0.0
+
+    loop_frame = _make_loose_filament_loop_jpeg(with_loop=True)
+    res_loop = detector.analyze(loop_frame, PrinterContext(is_printing=True, current_z=20.0))
+    assert res_loop.sub_scores.filament_runout >= 0.45
+    assert FailureType.FILAMENT_RUNOUT.value in res_loop.failure_types
+    assert res_loop.status in (DetectionStatus.WARNING, DetectionStatus.FAILURE)
+    assert any(b.label == FailureType.FILAMENT_RUNOUT.value for b in res_loop.bounding_boxes)
+
+
+def test_parse_vision_json_and_prompt_for_filament_runout():
+    from octoprint_printguard.vision_providers import build_user_prompt
+
+    raw_json = json.dumps(
+        {
+            "status": "failure",
+            "confidence": 0.86,
+            "failure_types": ["filament_runout"],
+            "sub_scores": {
+                "no_extrusion": 0.0,
+                "bed_detachment": 0.0,
+                "spaghetti": 0.0,
+                "layer_shift": 0.0,
+                "nozzle_blob": 0.0,
+                "filament_runout": 0.86,
+            },
+            "explanation": "Loose coiled filament strand above the extruder indicates imminent filament runout.",
+            "bounding_boxes": [
+                {
+                    "x_min": 0.29,
+                    "y_min": 0.16,
+                    "x_max": 0.59,
+                    "y_max": 0.33,
+                    "label": "filament_runout",
+                    "confidence": 0.86,
+                }
+            ],
+        }
+    )
+    res = parse_vision_json(raw_json)
+    assert res.status == DetectionStatus.FAILURE
+    assert FailureType.FILAMENT_RUNOUT.value in res.failure_types
+    assert res.sub_scores.filament_runout == 0.86
+    assert FailureType.label(FailureType.FILAMENT_RUNOUT.value) == "Filament Runout / Loose Feed"
+
+    hint = DetectionResult(
+        status=DetectionStatus.FAILURE,
+        confidence=0.73,
+        failure_types=[FailureType.FILAMENT_RUNOUT.value],
+        sub_scores=SubScores(filament_runout=0.73),
+        explanation="Loose or coiled filament loop detected in upper feed path above extruder.",
+    )
+    prompt = build_user_prompt(PrinterContext(is_printing=True, current_z=27.6), local_hint=hint)
+    assert "filament_runout=0.73" in prompt
+    assert "upper filament feed path" in prompt
+
+
+@patch("octoprint_printguard.vision_providers.requests.post")
+def test_hybrid_escalates_and_merges_filament_runout(mock_post):
+    mock_resp = MagicMock()
+    mock_resp.ok = True
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {
+                            "text": json.dumps(
+                                {
+                                    "status": "failure",
+                                    "confidence": 0.88,
+                                    "failure_types": ["filament_runout"],
+                                    "sub_scores": {"filament_runout": 0.88},
+                                    "explanation": "Loose filament loop above the extruder is about to run out.",
+                                    "bounding_boxes": [],
+                                }
+                            )
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+    mock_post.return_value = mock_resp
+
+    vision_client = VisionAIClient(provider="gemini", api_key="test-key")
+    hybrid = HybridDetector(
+        mode="hybrid",
+        vision_client=vision_client,
+        escalation_threshold=0.35,
+        vision_ai_periodic_interval=10,
+    )
+    # Prime check counter past check #1 with a clean frame
+    hybrid._check_counter = 2
+    loop_jpeg = _make_loose_filament_loop_jpeg(with_loop=True)
+    res = hybrid.analyze(loop_jpeg, PrinterContext(is_printing=True, current_z=27.6))
+
+    assert mock_post.called
+    assert res.source == "hybrid"
+    assert res.status == DetectionStatus.FAILURE
+    assert FailureType.FILAMENT_RUNOUT.value in res.failure_types
+    assert res.sub_scores.filament_runout >= 0.85

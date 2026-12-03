@@ -15,6 +15,7 @@ class FailureType(str, Enum):
     SPAGHETTI = "spaghetti"  # Tangled filament strands / spaghetti monster
     LAYER_SHIFT = "layer_shift"  # Horizontal step shift in layers
     NOZZLE_BLOB = "nozzle_blob"  # Filament mass accumulating on hotend/nozzle
+    FILAMENT_RUNOUT = "filament_runout"  # Loose/coiled/slack filament feed or imminent runout above extruder
 
     @classmethod
     def label(cls, failure_type: str) -> str:
@@ -24,6 +25,7 @@ class FailureType(str, Enum):
             cls.SPAGHETTI.value: "Spaghetti / Tangled Filament",
             cls.LAYER_SHIFT.value: "Layer Shift",
             cls.NOZZLE_BLOB.value: "Nozzle Blob / Clog",
+            cls.FILAMENT_RUNOUT.value: "Filament Runout / Loose Feed",
         }
         return labels.get(str(failure_type), str(failure_type))
 
@@ -85,6 +87,7 @@ class SubScores:
     spaghetti: float = 0.0
     layer_shift: float = 0.0
     nozzle_blob: float = 0.0
+    filament_runout: float = 0.0
 
     def to_dict(self) -> Dict[str, float]:
         return {
@@ -93,6 +96,7 @@ class SubScores:
             "spaghetti": round(self.spaghetti, 3),
             "layer_shift": round(self.layer_shift, 3),
             "nozzle_blob": round(self.nozzle_blob, 3),
+            "filament_runout": round(self.filament_runout, 3),
         }
 
 

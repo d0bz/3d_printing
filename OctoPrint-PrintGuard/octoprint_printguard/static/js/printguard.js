@@ -54,6 +54,7 @@ $(function () {
         self.scoreNoExtrusion = ko.observable(0.0);
         self.scoreBedDetachment = ko.observable(0.0);
         self.scoreSpaghetti = ko.observable(0.0);
+        self.scoreFilamentRunout = ko.observable(0.0);
         self.scoreOther = ko.observable(0.0);
         self.history = ko.observableArray([]);
         self.snapshotTimestamp = ko.observable(Date.now());
@@ -235,6 +236,10 @@ $(function () {
             return Math.round(self.scoreSpaghetti() * 100) + "%";
         });
 
+        self.scoreFilamentRunoutPct = ko.pureComputed(function () {
+            return Math.round(self.scoreFilamentRunout() * 100) + "%";
+        });
+
         self.scoreOtherPct = ko.pureComputed(function () {
             return Math.round(self.scoreOther() * 100) + "%";
         });
@@ -338,6 +343,7 @@ $(function () {
                 self.scoreNoExtrusion(sub.no_extrusion || 0.0);
                 self.scoreBedDetachment(sub.bed_detachment || 0.0);
                 self.scoreSpaghetti(sub.spaghetti || 0.0);
+                self.scoreFilamentRunout(sub.filament_runout || 0.0);
                 self.scoreOther(Math.max(sub.layer_shift || 0.0, sub.nozzle_blob || 0.0));
                 self.snapshotTimestamp(Date.now());
             } else if (data.current_z !== prevZ) {

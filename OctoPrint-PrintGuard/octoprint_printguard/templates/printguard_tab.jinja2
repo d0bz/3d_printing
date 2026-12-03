@@ -6,7 +6,7 @@
                 <span class="label" data-bind="css: statusBadgeClass, text: statusBadgeText"></span>
             </h3>
             <p class="muted">
-                Real-time camera inspection for air printing (no extrusion), bed detachment/warping, and spaghetti.
+                Real-time camera inspection for air printing (no extrusion), bed detachment/warping, spaghetti, and loose/running-out filament feed.
             </p>
         </div>
         <div class="span5 text-right printguard-actions">
@@ -144,6 +144,14 @@
                     </div>
                     <div class="progress progress-small">
                         <div class="bar" data-bind="style: { width: scoreSpaghettiPct }, css: barClass(scoreSpaghetti())"></div>
+                    </div>
+
+                    <div class="printguard-meter-label">
+                        <span>Filament Runout / Loose Feed</span>
+                        <span data-bind="text: scoreFilamentRunoutPct"></span>
+                    </div>
+                    <div class="progress progress-small">
+                        <div class="bar" data-bind="style: { width: scoreFilamentRunoutPct }, css: barClass(scoreFilamentRunout())"></div>
                     </div>
 
                     <div class="printguard-meter-label">
