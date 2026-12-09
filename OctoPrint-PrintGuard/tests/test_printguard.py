@@ -955,9 +955,59 @@ def test_local_cv_detects_loose_filament_loop():
     loop_frame = _make_loose_filament_loop_jpeg(with_loop=True)
     res_loop = detector.analyze(loop_frame, PrinterContext(is_printing=True, current_z=20.0))
     assert res_loop.sub_scores.filament_runout >= 0.45
+    assert res_loop.sub_scores.filament_runout < detector.failure_threshold
     assert FailureType.FILAMENT_RUNOUT.value in res_loop.failure_types
-    assert res_loop.status in (DetectionStatus.WARNING, DetectionStatus.FAILURE)
+    assert res_loop.status == DetectionStatus.WARNING
     assert any(b.label == FailureType.FILAMENT_RUNOUT.value for b in res_loop.bounding_boxes)
+
+
+def test_local_cv_rejects_hardware_u_shape_false_positive():
+    """Extruder top edge + vertical cable + right rail framing empty acrylic must not trigger filament_runout."""
+    img = Image.new("RGB", (480, 853), color=(175, 178, 180))
+    draw = ImageDraw.Draw(img)
+    # Print bed and printed part in lower half
+    draw.rectangle([40, 440, 440, 560], fill=(70, 72, 75))
+    draw.rectangle([220, 430, 340, 480], fill=(230, 232, 235))
+    # Dual-extruder block, vertical cable/filament, and right vertical rail forming a U-shape
+    draw.rectangle([220, 235, 420, 320], fill=(215, 110, 55))
+    draw.line([(265, 20), (285, 235)], fill=(245, 245, 245), width=4)
+    draw.line([(255, 20), (275, 235)], fill=(40, 42, 45), width=8)
+    draw.rectangle([405, 50, 425, 240], fill=(35, 35, 38))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=90)
+
+    detector = LocalCVDetector(warning_threshold=0.45, failure_threshold=0.70)
+    res = detector.analyze(buf.getvalue(), PrinterContext(is_printing=True, current_z=5.2))
+    assert res.sub_scores.filament_runout == 0.0
+    assert FailureType.FILAMENT_RUNOUT.value not in res.failure_types
+    assert res.status == DetectionStatus.OK
+
+
+def test_local_cv_detects_bright_and_partially_occluded_filament_loops():
+    # Bright white filament coil on dark background (top-hat polarity)
+    img_dark = Image.new("RGB", (480, 853), color=(45, 48, 52))
+    draw_dark = ImageDraw.Draw(img_dark)
+    draw_dark.ellipse([150, 130, 290, 270], outline=(235, 235, 240), width=3)
+    buf_dark = io.BytesIO()
+    img_dark.save(buf_dark, format="JPEG", quality=90)
+
+    det1 = LocalCVDetector(warning_threshold=0.45, failure_threshold=0.70)
+    res_white = det1.analyze(buf_dark.getvalue(), PrinterContext(is_printing=True, current_z=15.0))
+    assert res_white.sub_scores.filament_runout >= 0.45
+    assert FailureType.FILAMENT_RUNOUT.value in res_white.failure_types
+
+    # Dark filament coil partially occluded (~20%) by the orange extruder block
+    img_occ = Image.new("RGB", (480, 853), color=(155, 160, 165))
+    draw_occ = ImageDraw.Draw(img_occ)
+    draw_occ.ellipse([135, 140, 275, 280], outline=(25, 25, 28), width=3)
+    draw_occ.rectangle([225, 215, 360, 295], fill=(210, 110, 60))
+    buf_occ = io.BytesIO()
+    img_occ.save(buf_occ, format="JPEG", quality=90)
+
+    det2 = LocalCVDetector(warning_threshold=0.45, failure_threshold=0.70)
+    res_occ = det2.analyze(buf_occ.getvalue(), PrinterContext(is_printing=True, current_z=15.0))
+    assert res_occ.sub_scores.filament_runout >= 0.45
+    assert FailureType.FILAMENT_RUNOUT.value in res_occ.failure_types
 
 
 def test_parse_vision_json_and_prompt_for_filament_runout():
@@ -1053,3 +1103,45 @@ def test_hybrid_escalates_and_merges_filament_runout(mock_post):
     assert res.status == DetectionStatus.FAILURE
     assert FailureType.FILAMENT_RUNOUT.value in res.failure_types
     assert res.sub_scores.filament_runout >= 0.85
+
+
+def test_filament_runout_cv_can_be_toggled_off_live():
+    plugin = PrintGuardPlugin()
+    plugin._settings = _FakeSettings({"local_cv_enabled": True, "filament_runout_cv_enabled": True})
+    plugin._rebuild_components()
+    detector_before = plugin._detector
+    loop_jpeg = _make_loose_filament_loop_jpeg(with_loop=True)
+
+    # Enabled by default: detects loose filament loop
+    res_on = plugin._detector.local_detector.analyze(
+        loop_jpeg, PrinterContext(is_printing=True, current_z=20.0)
+    )
+    assert res_on.sub_scores.filament_runout >= 0.45
+
+    # Simulate pending false-alarm counters and switch off live via API command
+    plugin._local_cv_streak = 2
+    plugin._false_alarm_count = 3
+    resp = plugin.on_api_command("set_filament_runout_cv", {"enabled": False})
+    assert resp["ok"] is True
+    assert resp["filament_runout_cv_enabled"] is False
+    assert resp["state"]["filament_runout_cv_enabled"] is False
+    assert plugin._settings.get(["filament_runout_cv_enabled"]) is False
+    assert plugin._detector is detector_before  # Preserves active print tracking state
+    assert plugin._local_cv_streak == 0
+    assert plugin._false_alarm_count == 0
+
+    # Immediately disabled on next frame
+    res_off = plugin._detector.local_detector.analyze(
+        loop_jpeg, PrinterContext(is_printing=True, current_z=20.4)
+    )
+    assert res_off.sub_scores.filament_runout == 0.0
+    assert FailureType.FILAMENT_RUNOUT.value not in res_off.failure_types
+
+    # Can be switched back ON live
+    resp2 = plugin.on_api_command("set_filament_runout_cv", {"enabled": True})
+    assert resp2["ok"] is True
+    assert resp2["filament_runout_cv_enabled"] is True
+    res_back_on = plugin._detector.local_detector.analyze(
+        loop_jpeg, PrinterContext(is_printing=True, current_z=20.8)
+    )
+    assert res_back_on.sub_scores.filament_runout >= 0.45

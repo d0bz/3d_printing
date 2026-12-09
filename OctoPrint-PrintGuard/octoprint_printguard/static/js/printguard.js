@@ -39,6 +39,7 @@ $(function () {
         self.lastExplanation = ko.observable("Waiting for camera inspection...");
         self.expectedModelSummary = ko.observable("");
         self.localCvEnabled = ko.observable(true);
+        self.filamentRunoutCvEnabled = ko.observable(true);
         self.localCvInterval = ko.observable(30);
         self.falseAlarmCount = ko.observable(0);
         self.falseAlarmLimit = ko.observable(5);
@@ -215,6 +216,23 @@ $(function () {
                 });
         };
 
+        self.toggleFilamentRunoutCv = function () {
+            var target = !self.filamentRunoutCvEnabled();
+            OctoPrint.simpleApiCommand("printguard", "set_filament_runout_cv", { enabled: target })
+                .done(function (response) {
+                    if (response && response.state) {
+                        self.applyState(response.state);
+                    }
+                    if (typeof PNotify !== "undefined") {
+                        new PNotify({
+                            title: "PrintGuard Filament CV",
+                            text: "Local CV filament check is now " + (target ? "ON" : "OFF") + " (Vision AI still checks filament)",
+                            type: "info"
+                        });
+                    }
+                });
+        };
+
         self.formattedZ = ko.pureComputed(function () {
             var z = self.currentZ();
             return (z !== null && z !== undefined) ? z.toFixed(2) + " mm" : "N/A";
@@ -326,6 +344,9 @@ $(function () {
                 self.falseAlarmCount(data.cv_false_alarm_count || 0);
                 self.falseAlarmLimit(data.cv_false_alarm_limit || 0);
                 self.cvTicks(data.cv_ticks || []);
+            }
+            if (data.filament_runout_cv_enabled !== undefined) {
+                self.filamentRunoutCvEnabled(!!data.filament_runout_cv_enabled);
             }
             self.applyGate(data);
             if (data.expected_model_summary !== undefined) {

@@ -220,6 +220,7 @@ class PrintGuardPlugin(
             "failure_recheck_threshold": 2,
             # Fast Local CV ticks, escalation and false-alarm handling
             "local_cv_enabled": True,
+            "filament_runout_cv_enabled": True,
             "local_cv_interval_seconds": 30,
             "local_cv_escalate_consecutive": 2,
             "cv_false_alarm_limit": 5,
@@ -334,6 +335,9 @@ class PrintGuardPlugin(
             failure_threshold=failure_th,
             sensitivity=sensitivity,
             onnx_model_path=onnx_path,
+            filament_runout_enabled=bool(
+                self._get_setting("filament_runout_cv_enabled", True)
+            ),
         )
         vision_client = VisionAIClient(
             provider=str(self._get_setting("vision_provider", "gemini")),
@@ -1534,6 +1538,9 @@ class PrintGuardPlugin(
             "current_z": self._current_z,
             "detection_mode": str(self._get_setting("detection_mode", "hybrid")),
             "local_cv_enabled": bool(self._get_setting("local_cv_enabled", True)),
+            "filament_runout_cv_enabled": bool(
+                self._get_setting("filament_runout_cv_enabled", True)
+            ),
             "local_cv_interval_seconds": int(self._get_setting("local_cv_interval_seconds", 30) or 0),
             "cv_false_alarm_count": self._false_alarm_count,
             "cv_false_alarm_limit": int(self._get_setting("cv_false_alarm_limit", 5) or 0),
@@ -1567,6 +1574,7 @@ class PrintGuardPlugin(
             "toggle_monitoring": [],
             "toggle_phone_torch": [],
             "set_local_cv": ["enabled"],
+            "set_filament_runout_cv": ["enabled"],
         }
 
     def on_api_get(self, request: Any) -> Any:
@@ -1605,6 +1613,28 @@ class PrintGuardPlugin(
             self._rebuild_components()
             self._send_ui_update()
             resp = {"ok": True, "local_cv_enabled": enabled, "state": self.get_state_payload()}
+            return flask.jsonify(resp) if (HAS_OCTOPRINT and flask is not None) else resp
+
+        if command == "set_filament_runout_cv":
+            enabled = bool(data.get("enabled"))
+            if self._settings is not None:
+                try:
+                    self._settings.set(["filament_runout_cv_enabled"], enabled)
+                    self._settings.save()
+                except Exception as exc:
+                    self._logger.warning("Failed to save filament_runout_cv_enabled: %s", exc)
+            self._false_alarm_count = 0
+            self._local_cv_streak = 0
+            if self._detector is not None and hasattr(self._detector, "local_detector"):
+                self._detector.local_detector.filament_runout_enabled = enabled
+            else:
+                self._rebuild_components()
+            self._send_ui_update()
+            resp = {
+                "ok": True,
+                "filament_runout_cv_enabled": enabled,
+                "state": self.get_state_payload(),
+            }
             return flask.jsonify(resp) if (HAS_OCTOPRINT and flask is not None) else resp
 
         if command == "set_interval":

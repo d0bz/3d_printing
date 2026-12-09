@@ -32,6 +32,10 @@
                 <i class="fa fa-eye"></i>
                 <span data-bind="text: localCvEnabled() ? 'Local CV: ON' : 'Local CV: OFF'"></span>
             </button>
+            <button class="btn" data-bind="click: toggleFilamentRunoutCv, enable: localCvEnabled, css: {'btn-success': filamentRunoutCvEnabled() && localCvEnabled(), 'btn-warning': !filamentRunoutCvEnabled() && localCvEnabled()}" title="Switch Local CV filament loop/runout check on or off while running (other Local CV checks and Vision AI keep running)">
+                <i class="fa fa-circle-o-notch"></i>
+                <span data-bind="text: filamentRunoutCvEnabled() ? 'Filament CV: ON' : 'Filament CV: OFF'"></span>
+            </button>
             <button class="btn btn-primary" data-bind="click: runManualCheck, disable: isChecking">
                 <i class="fa fa-camera" data-bind="css: {'fa-spin fa-spinner': isChecking, 'fa-camera': !isChecking()}"></i>
                 <span data-bind="text: isChecking() ? 'Analyzing...' : 'Check Now'"></span>
@@ -147,7 +151,10 @@
                     </div>
 
                     <div class="printguard-meter-label">
-                        <span>Filament Runout / Loose Feed</span>
+                        <span>
+                            Filament Runout / Loose Feed
+                            <span class="muted" style="font-size: 11px;" data-bind="visible: !filamentRunoutCvEnabled()">(Local CV off)</span>
+                        </span>
                         <span data-bind="text: scoreFilamentRunoutPct"></span>
                     </div>
                     <div class="progress progress-small">

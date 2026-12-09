@@ -116,11 +116,13 @@ class LocalCVDetector:
         failure_threshold: float = 0.70,
         sensitivity: float = 1.0,
         onnx_model_path: str = "",
+        filament_runout_enabled: bool = True,
     ):
         self.warning_threshold = warning_threshold
         self.failure_threshold = failure_threshold
         self.sensitivity = max(0.2, min(2.5, float(sensitivity)))
         self.onnx_model_path = onnx_model_path
+        self.filament_runout_enabled = bool(filament_runout_enabled)
         self._onnx_session: Optional[Any] = None
 
         # State across print frames
@@ -213,8 +215,12 @@ class LocalCVDetector:
             notes.append(blob_note)
 
         # 5. Upper Filament Feed / Loose Coil / Imminent Runout Detection
-        upper_gray = decode_image_to_gray_aspect(current_jpeg)
-        runout_score, runout_box, runout_note = self._detect_filament_runout(upper_gray)
+        upper_gray: Optional[np.ndarray] = None
+        if self.filament_runout_enabled:
+            upper_gray = decode_image_to_gray_aspect(current_jpeg)
+            runout_score, runout_box, runout_note = self._detect_filament_runout(upper_gray)
+        else:
+            runout_score, runout_box, runout_note = 0.0, None, ""
         if runout_box and runout_score >= self.warning_threshold:
             bboxes.append(runout_box)
         if runout_note:
@@ -257,7 +263,7 @@ class LocalCVDetector:
             status = DetectionStatus.OK
             if self._baseline_bed_frame is None:
                 self._baseline_bed_frame = gray.copy()
-            if self._baseline_upper_gray is None:
+            if self._baseline_upper_gray is None and upper_gray is not None:
                 self._baseline_upper_gray = upper_gray.copy()
 
         if not notes:
@@ -654,10 +660,15 @@ class LocalCVDetector:
             maxRadius=max_r,
         )
 
+        roi_f = roi.astype(np.float32)
+        flank_d = float(max(3, k_size // 2 + 1))
+        ridge_thresh = 18.0
+        flank_thresh = 10.0
+
         best_score = 0.0
         best_box: Optional[BoundingBox] = None
 
-        for ridge in (bh, th):
+        for polarity, ridge in ((-1.0, bh), (1.0, th)):
             src = cv2.GaussianBlur(ridge, (5, 5), 1.0)
             circles_ridge = cv2.HoughCircles(
                 src,
@@ -687,6 +698,7 @@ class LocalCVDetector:
 
                 best_ring = np.zeros(72, dtype=np.float32)
                 best_gray = np.zeros(72, dtype=np.float32)
+                best_dr = np.zeros(72, dtype=np.float32)
                 best_px = np.zeros(72, dtype=np.int32)
                 best_py = np.zeros(72, dtype=np.int32)
                 for dr in (-2, -1, 0, 1, 2):
@@ -695,19 +707,54 @@ class LocalCVDetector:
                     vals = ridge[py, px].astype(np.float32)
                     better = vals > best_ring
                     best_ring = np.where(better, vals, best_ring)
-                    best_gray = np.where(better, roi[py, px].astype(np.float32), best_gray)
+                    best_gray = np.where(better, roi_f[py, px], best_gray)
+                    best_dr = np.where(better, float(dr), best_dr)
                     best_px = np.where(better, px, best_px)
                     best_py = np.where(better, py, best_py)
 
-                ring_hits = best_ring > 12.0
+                # Two-sided thin-strand cross-section check: a real filament strand contrasts
+                # with BOTH its inner and outer flanks, whereas a solid hardware step-edge
+                # (e.g. top of extruder housing or vertical gantry rail) only contrasts on one side.
+                r_hit = r + best_dr
+                in_x = np.clip(
+                    np.round(cx + np.maximum(1.0, r_hit - flank_d) * cos_a).astype(np.int32),
+                    0,
+                    rw - 1,
+                )
+                in_y = np.clip(
+                    np.round(cy + np.maximum(1.0, r_hit - flank_d) * sin_a).astype(np.int32),
+                    0,
+                    rh - 1,
+                )
+                out_x = np.clip(
+                    np.round(cx + (r_hit + flank_d) * cos_a).astype(np.int32), 0, rw - 1
+                )
+                out_y = np.clip(
+                    np.round(cy + (r_hit + flank_d) * sin_a).astype(np.int32), 0, rh - 1
+                )
+                in_contrast = polarity * (best_gray - roi_f[in_y, in_x])
+                out_contrast = polarity * (best_gray - roi_f[out_y, out_x])
+                two_sided = (in_contrast >= flank_thresh) & (out_contrast >= flank_thresh)
+
+                ring_hits = (best_ring > ridge_thresh) & two_sided
                 ring_cov = float(np.mean(ring_hits))
-                if ring_cov < 0.52:
+                if ring_cov < 0.65:
+                    continue
+
+                # Require strand presence in all 4 quadrants so open U/L-shaped hardware
+                # boundaries (extruder + cable + rail around empty background) cannot pass.
+                q_right = 0.5 * (float(np.mean(ring_hits[0:9])) + float(np.mean(ring_hits[63:72])))
+                q_down = float(np.mean(ring_hits[9:27]))
+                q_left = float(np.mean(ring_hits[27:45]))
+                q_up = float(np.mean(ring_hits[45:63]))
+                min_quad = min(q_right, q_down, q_left, q_up)
+                if min_quad < 0.38:
                     continue
 
                 # If we have a verified-clean baseline, ignore static circular hardware
                 if base_roi is not None:
                     hit_diff = np.abs(
-                        roi[best_py[ring_hits], best_px[ring_hits]].astype(np.float32)
+                        roi_f[best_py[ring_hits], best_px[ring_hits]]
                         - base_roi[best_py[ring_hits], best_px[ring_hits]].astype(np.float32)
                     )
                     if float(np.mean(hit_diff > 14.0)) < 0.25:
@@ -729,7 +776,7 @@ class LocalCVDetector:
                     else:
                         cur_run = 0
                 max_arc_frac = min(1.0, max_run / 72.0)
-                if max_arc_frac < 0.40:
+                if max_arc_frac < 0.55:
                     continue
 
                 # Hollow interior check (both thin ridges and general Canny edges)
@@ -738,7 +785,7 @@ class LocalCVDetector:
                 for frac in (0.30, 0.55):
                     ix = np.clip(np.round(cx + (r * frac) * cos_a).astype(np.int32), 0, rw - 1)
                     iy = np.clip(np.round(cy + (r * frac) * sin_a).astype(np.int32), 0, rh - 1)
-                    inner_ridge_vals.append(ridge[iy, ix] > 12.0)
+                    inner_ridge_vals.append(ridge[iy, ix] > ridge_thresh)
                     inner_edge_vals.append(edges[iy, ix] > 0)
                 inner_cov = float(np.mean(np.concatenate(inner_ridge_vals)))
                 inner_edge = float(np.mean(np.concatenate(inner_edge_vals)))
@@ -749,26 +796,27 @@ class LocalCVDetector:
                 ext_offset = max(5.0, k_size * 1.1)
                 ex = np.clip(np.round(cx + (r + ext_offset) * cos_a).astype(np.int32), 0, rw - 1)
                 ey = np.clip(np.round(cy + (r + ext_offset) * sin_a).astype(np.int32), 0, rh - 1)
-                outer_cov = float(np.mean(ridge[ey, ex] > 12.0))
+                outer_cov = float(np.mean(ridge[ey, ex] > ridge_thresh))
                 if outer_cov > 0.25:
                     continue
 
                 # Intensity consistency along the thin strand
                 gray_std = float(np.std(best_gray[ring_hits]))
-                if gray_std > 45.0:
+                if gray_std > 32.0:
                     continue
 
                 hollow_ratio = ring_cov / max(0.04, inner_cov)
                 iso_ratio = ring_cov / max(0.04, outer_cov)
-                if hollow_ratio < 3.2 or iso_ratio < 2.2:
+                if hollow_ratio < 3.5 or iso_ratio < 2.4:
                     continue
 
+                max_local_score = max(self.warning_threshold + 0.05, self.failure_threshold - 0.02)
                 score = float(
                     min(
-                        0.85,
-                        0.55
-                        + 0.25 * min(1.0, (ring_cov - 0.50) / 0.30)
-                        + 0.15 * min(1.0, (hollow_ratio - 3.0) / 4.0),
+                        max_local_score,
+                        0.46
+                        + 0.14 * min(1.0, (ring_cov - 0.65) / 0.30)
+                        + 0.08 * min(1.0, (min_quad - 0.38) / 0.45),
                     )
                 )
                 if score > best_score:

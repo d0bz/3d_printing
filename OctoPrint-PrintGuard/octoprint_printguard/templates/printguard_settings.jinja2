@@ -96,6 +96,16 @@
     </div>
 
     <div class="control-group">
+        <label class="control-label">Local CV Filament Check</label>
+        <div class="controls">
+            <label class="checkbox">
+                <input type="checkbox" data-bind="checked: settings.plugins.printguard.filament_runout_cv_enabled">
+                Enable Local CV loose/coiled filament check above extruder (can also be switched off live on the PrintGuard tab while running; Vision AI keeps checking filament)
+            </label>
+        </div>
+    </div>
+
+    <div class="control-group">
         <label class="control-label">Local CV Interval (seconds)</label>
         <div class="controls">
             <input type="number" class="input-small" min="0" max="600"
