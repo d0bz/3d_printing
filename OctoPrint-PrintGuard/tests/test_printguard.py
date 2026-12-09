@@ -1011,7 +1011,10 @@ def test_local_cv_detects_bright_and_partially_occluded_filament_loops():
 
 
 def test_parse_vision_json_and_prompt_for_filament_runout():
-    from octoprint_printguard.vision_providers import build_user_prompt
+    from octoprint_printguard.vision_providers import SYSTEM_PROMPT, build_user_prompt
+
+    assert "cropped out of the camera frame" in SYSTEM_PROMPT
+    assert "dual-extruder" in SYSTEM_PROMPT
 
     raw_json = json.dumps(
         {
