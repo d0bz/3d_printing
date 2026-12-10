@@ -66,6 +66,11 @@ class LayerSlice:
     obj_anchor: Dict[str, List[float]] = field(default_factory=dict)
 
 
+def _is_support_name(name: str) -> bool:
+    """Return True if the object name represents non-mesh structures (supports, raft, prime tower)."""
+    return name.upper() == "NONMESH"
+
+
 @dataclass
 class ObjectInfo:
     """Summary of one printed object (slicer @Object / ;MESH:) on the build plate."""
@@ -81,7 +86,7 @@ class ObjectInfo:
 
     @property
     def label(self) -> str:
-        if self.name.upper() == "NONMESH":
+        if _is_support_name(self.name):
             return "Support/other"
         base = self.name
         for ext in (".stl", ".3mf", ".obj"):
@@ -275,7 +280,8 @@ class GCodeModelAnalyzer:
                 }
             )
 
-        real_objects = [o for o in objects_status if o["name"].upper() != "NONMESH"]
+        real_objects = [o for o in objects_status if not _is_support_name(o["name"])]
+        support_objects = [o for o in objects_status if _is_support_name(o["name"])]
         if len(real_objects) > 1:
             obj_label = f"{len(real_objects)} objects"
             obj_lines = "; ".join(
@@ -304,6 +310,20 @@ class GCodeModelAnalyzer:
                 f"{d_mm:.1f}mm deep (Y:{fp_ymin:.0f}..{fp_ymax:.0f}); "
                 f"current top layer cross-section: {active_w:.1f}mm × {active_d:.1f}mm."
             )
+        if support_objects:
+            sup = support_objects[0]
+            if sup["status"] == "waiting":
+                summary += (
+                    " Includes slicer support structures (Support/other: waiting, starts at higher layers; "
+                    "shown in pink in the reference diagram)."
+                )
+            else:
+                summary += (
+                    f" Includes slicer support structures ({sup['label']}: {sup['status']}, "
+                    f"layer {sup['layers_done']}/{sup['layers_total']}, "
+                    f"X:{sup['x_min']:.0f}..{sup['x_max']:.0f} Y:{sup['y_min']:.0f}..{sup['y_max']:.0f}, "
+                    f"height {sup['height_mm']:.1f}mm; shown in pink in the reference diagram)."
+                )
 
         ref_jpeg = self.render_expected_model_jpeg(model, eff_z, active_layers, overlay=overlay)
 
@@ -441,7 +461,8 @@ class GCodeModelAnalyzer:
         cur_e = 0.0
         relative_e = False
         is_outer_wall = True
-        in_skirt_or_support = False
+        is_support = False
+        in_skirt_or_brim = False
         default_obj = "(model)"
         cur_obj = default_obj
         saw_object_marker = False
@@ -450,11 +471,40 @@ class GCodeModelAnalyzer:
 
         layers_by_z: Dict[float, LayerSlice] = {}
         layer_counter = 0
+        # Per-(z_key, obj) uniform decimation state [seen_count, stride] so dense support layers
+        # stay bounded in memory while still spanning the entire plate evenly.
+        obj_decim: Dict[Tuple[float, str], List[int]] = {}
 
         # Per-object, per-layer cap: each object gets its own evenly-decimated segment budget so a
         # large first object can never starve the others (multi-object plates).
         max_segments_per_obj_layer = 700
+        max_support_segments_per_layer = 250
         min_seg_len = 1.5
+        min_support_seg_len = 2.0
+
+        def _append_segment(
+            ly_obj: LayerSlice,
+            z_k: float,
+            obj_k: str,
+            ax: float,
+            ay: float,
+            bx: float,
+            by: float,
+            outer_flag: bool,
+            cap: int,
+        ) -> None:
+            key = (z_k, obj_k)
+            st = obj_decim.get(key)
+            if st is None:
+                st = [0, 1]
+                obj_decim[key] = st
+            if st[0] % st[1] == 0:
+                segs = ly_obj.obj_segments[obj_k]
+                segs.append((ax, ay, bx, by, outer_flag))
+                if len(segs) >= cap:
+                    del segs[1::2]
+                    st[1] *= 2
+            st[0] += 1
 
         with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
             for raw_line in f:
@@ -504,13 +554,33 @@ class GCodeModelAnalyzer:
                         in_layer_body = True
                     elif line.startswith(";TYPE:"):
                         t_val = line.split(":", 1)[1].strip().upper()
-                        is_outer_wall = "WALL-OUTER" in t_val or "EXTERNAL" in t_val or "PERIMETER" in t_val
-                        in_skirt_or_support = "SKIRT" in t_val or "BRIM" in t_val
+                        in_skirt_or_brim = "SKIRT" in t_val or "BRIM" in t_val
+                        is_support = not in_skirt_or_brim and (
+                            "SUPPORT" in t_val
+                            or "RAFT" in t_val
+                            or "PRIME-TOWER" in t_val
+                            or "PRIME TOWER" in t_val
+                            or "WIPE TOWER" in t_val
+                        )
+                        is_outer_wall = (
+                            not in_skirt_or_brim
+                            and not is_support
+                            and (
+                                "WALL-OUTER" in t_val
+                                or "OUTER WALL" in t_val
+                                or "OVERHANG WALL" in t_val
+                                or "EXTERNAL" in t_val
+                                or "PERIMETER" in t_val
+                            )
+                        )
                     elif line.startswith(";MESH:"):
                         mesh_name = line.split(":", 1)[1].strip()
                         if mesh_name:
                             cur_obj = mesh_name
                             saw_object_marker = True
+                            if not _is_support_name(mesh_name):
+                                is_support = False
+                                in_skirt_or_brim = False
                     continue
 
                 if line.startswith("@Object"):
@@ -520,6 +590,9 @@ class GCodeModelAnalyzer:
                         cur_obj = obj_name
                         saw_object_marker = True
                         model.object_name = obj_name
+                        if not _is_support_name(obj_name):
+                            is_support = False
+                            in_skirt_or_brim = False
                     continue
 
                 # Strip inline comments
@@ -572,8 +645,8 @@ class GCodeModelAnalyzer:
                             e_delta = val - cur_e
                             cur_e = val
 
-                # Check if this is an actual model extrusion move
-                if has_xy and e_delta > 0.0001 and not in_skirt_or_support:
+                # Check if this is an actual model or support extrusion move
+                if has_xy and e_delta > 0.0001 and not in_skirt_or_brim:
                     # Skip start G-code prime line if before ;LAYER:0 or at X < 15mm
                     if (has_layer_markers and not in_layer_body) or (
                         not has_layer_markers and new_x < 15.0 and cur_x < 15.0
@@ -599,12 +672,16 @@ class GCodeModelAnalyzer:
                         ly.y_max = max(ly.y_max, y0, y1)
                         ly.extrusion_length_mm += e_delta
 
+                        # Route support extrusions to NONMESH even on slicers without ;MESH:NONMESH
+                        target_obj = "NONMESH" if is_support else cur_obj
+                        is_support_seg = is_support or _is_support_name(target_obj)
+
                         # Per-object bookkeeping (bounds, layer presence, evenly-decimated outline segments)
-                        obj_info = objects.get(cur_obj)
+                        obj_info = objects.get(target_obj)
                         if obj_info is None:
-                            obj_info = ObjectInfo(name=cur_obj)
-                            objects[cur_obj] = obj_info
-                            object_order.append(cur_obj)
+                            obj_info = ObjectInfo(name=target_obj)
+                            objects[target_obj] = obj_info
+                            object_order.append(target_obj)
                         obj_info.x_min = min(obj_info.x_min, x0, x1)
                         obj_info.y_min = min(obj_info.y_min, y0, y1)
                         obj_info.x_max = max(obj_info.x_max, x0, x1)
@@ -612,15 +689,15 @@ class GCodeModelAnalyzer:
                         obj_info.first_z = min(obj_info.first_z, z_key)
                         obj_info.last_z = max(obj_info.last_z, z_key)
 
-                        ob = ly.obj_bounds.get(cur_obj)
+                        ob = ly.obj_bounds.get(target_obj)
                         if ob is None:
-                            ly.obj_bounds[cur_obj] = [
+                            ly.obj_bounds[target_obj] = [
                                 min(x0, x1),
                                 min(y0, y1),
                                 max(x0, x1),
                                 max(y0, y1),
                             ]
-                            ly.obj_segments[cur_obj] = []
+                            ly.obj_segments[target_obj] = []
                             obj_info.layer_count += 1
                         else:
                             ob[0] = min(ob[0], x0, x1)
@@ -628,26 +705,50 @@ class GCodeModelAnalyzer:
                             ob[2] = max(ob[2], x0, x1)
                             ob[3] = max(ob[3], y0, y1)
 
-                        # Outline (outer wall) moves drive the visual. Tiny consecutive arc moves are merged
-                        # into longer chords (>= min_seg_len mm) so outlines stay continuous but compact.
-                        if is_outer_wall:
-                            seg_list = ly.obj_segments[cur_obj]
-                            anc = ly.obj_anchor.get(cur_obj)
+                        # Outline (outer wall) and support moves drive the visual. Tiny consecutive
+                        # arc moves are merged into chords so outlines stay continuous but compact.
+                        if is_outer_wall or is_support_seg:
+                            seg_thresh = min_support_seg_len if is_support_seg else min_seg_len
+                            seg_cap = (
+                                max_support_segments_per_layer
+                                if is_support_seg
+                                else max_segments_per_obj_layer
+                            )
+                            anc = ly.obj_anchor.get(target_obj)
                             if (
                                 anc is None
                                 or abs(anc[2] - x0) > 0.05
                                 or abs(anc[3] - y0) > 0.05
                             ):
+                                if anc is not None and math.hypot(anc[2] - anc[0], anc[3] - anc[1]) >= 0.5:
+                                    _append_segment(
+                                        ly,
+                                        z_key,
+                                        target_obj,
+                                        anc[0],
+                                        anc[1],
+                                        anc[2],
+                                        anc[3],
+                                        not is_support_seg,
+                                        seg_cap,
+                                    )
                                 anc = [x0, y0, x1, y1]  # new contiguous path
                             else:
                                 anc[2], anc[3] = x1, y1
-                            if (
-                                math.hypot(x1 - anc[0], y1 - anc[1]) >= min_seg_len
-                                and len(seg_list) < max_segments_per_obj_layer
-                            ):
-                                seg_list.append((anc[0], anc[1], x1, y1, True))
+                            if math.hypot(x1 - anc[0], y1 - anc[1]) >= seg_thresh:
+                                _append_segment(
+                                    ly,
+                                    z_key,
+                                    target_obj,
+                                    anc[0],
+                                    anc[1],
+                                    x1,
+                                    y1,
+                                    not is_support_seg,
+                                    seg_cap,
+                                )
                                 anc[0], anc[1] = x1, y1
-                            ly.obj_anchor[cur_obj] = anc
+                            ly.obj_anchor[target_obj] = anc
 
                 cur_x, cur_y, cur_z = new_x, new_y, new_z
 
@@ -658,7 +759,26 @@ class GCodeModelAnalyzer:
         ]
         for idx, ly in enumerate(sorted_layers):
             ly.layer_index = idx
-            # Fallback for files without outer-wall markers: keep a decimated sample of every object
+            # Flush any trailing short path tail (>= 0.5mm) so small support pillars & closed loops stay complete
+            for name, anc in ly.obj_anchor.items():
+                if math.hypot(anc[2] - anc[0], anc[3] - anc[1]) >= 0.5:
+                    is_sup = _is_support_name(name)
+                    seg_cap = (
+                        max_support_segments_per_layer
+                        if is_sup
+                        else max_segments_per_obj_layer
+                    )
+                    _append_segment(
+                        ly,
+                        ly.z_height,
+                        name,
+                        anc[0],
+                        anc[1],
+                        anc[2],
+                        anc[3],
+                        not is_sup,
+                        seg_cap,
+                    )
             merged: List[Tuple[float, float, float, float, bool]] = []
             for name, segs in ly.obj_segments.items():
                 merged.extend(segs)
@@ -692,11 +812,11 @@ class GCodeModelAnalyzer:
 
         return model
 
-    # Distinct per-object colours (printed volume); gold is reserved for the current Z layer
+    # Distinct per-object colours (printed volume); pink is reserved for supports, gold for current Z layer
+    SUPPORT_COLOR: Tuple[int, int, int] = (244, 114, 182)  # pink (Support/other)
     OBJECT_COLORS: List[Tuple[int, int, int]] = [
         (52, 211, 153),   # emerald
         (56, 189, 248),   # sky
-        (244, 114, 182),  # pink
         (251, 146, 60),   # orange
         (163, 230, 53),   # lime
         (167, 139, 250),  # violet
@@ -738,9 +858,18 @@ class GCodeModelAnalyzer:
         names = list(model.object_order) or sorted(
             {n for ly in model.layers for n in ly.obj_segments}
         )
-        color_for = {
-            n: self.OBJECT_COLORS[i % len(self.OBJECT_COLORS)] for i, n in enumerate(names)
-        }
+        color_for: Dict[str, Tuple[int, int, int]] = {}
+        real_color_idx = 0
+        for n in names:
+            if _is_support_name(n):
+                color_for[n] = self.SUPPORT_COLOR
+            else:
+                color_for[n] = self.OBJECT_COLORS[real_color_idx % len(self.OBJECT_COLORS)]
+                real_color_idx += 1
+        # Draw supports behind real model objects so support scaffolding never hides the model
+        support_names = [n for n in names if _is_support_name(n)]
+        model_names = [n for n in names if not _is_support_name(n)]
+        draw_order = support_names + model_names
 
         def obj_label(n: str) -> str:
             info = model.objects.get(n)
@@ -861,23 +990,49 @@ class GCodeModelAnalyzer:
                 return segs
             return segs[:: max(1, len(segs) // cap)]
 
-        # 1a. Future layers (ghosted) for every object
+        # 1a. Future layers (ghosted) for every object (supports first, models on top)
         for ly in sampled_future:
-            for segs in ly.obj_segments.values():
-                for x0, y0, x1, y1, _ in _thin(segs, 30):
+            for n in draw_order:
+                segs = ly.obj_segments.get(n)
+                if not segs:
+                    continue
+                is_sup = _is_support_name(n)
+                ghost_col = (52, 38, 56) if is_sup else (38, 48, 65)
+                for x0, y0, x1, y1, _ in _thin(segs, 22 if is_sup else 30):
                     draw.line(
                         [to_iso(x0, y0, ly.z_height), to_iso(x1, y1, ly.z_height)],
-                        fill=(38, 48, 65),
+                        fill=ghost_col,
                         width=1,
                     )
 
-        # 1b. Completed layers, each object in its own colour (darker at the base, brighter at the top)
+        # 1b. Completed layers: draw support scaffolding softly behind, then solid model layers on top
+        for ly in sampled_done:
+            if ly is top_ly and len(sampled_done) > 1:
+                continue
+            rel_z = min(1.0, ly.z_height / max(0.2, top_active_z))
+            sup_shade = 0.48 + 0.34 * rel_z
+            for n in support_names:
+                segs = ly.obj_segments.get(n)
+                if not segs:
+                    continue
+                base = color_for.get(n, self.SUPPORT_COLOR)
+                col = (int(base[0] * sup_shade), int(base[1] * sup_shade), int(base[2] * sup_shade))
+                for x0, y0, x1, y1, _ in _thin(segs, 65):
+                    draw.line(
+                        [to_iso(x0, y0, ly.z_height), to_iso(x1, y1, ly.z_height)],
+                        fill=col,
+                        width=1,
+                    )
+
         for ly in sampled_done:
             if ly is top_ly and len(sampled_done) > 1:
                 continue
             rel_z = min(1.0, ly.z_height / max(0.2, top_active_z))
             shade = 0.55 + 0.45 * rel_z
-            for n, segs in ly.obj_segments.items():
+            for n in model_names:
+                segs = ly.obj_segments.get(n)
+                if not segs:
+                    continue
                 base = color_for.get(n, (52, 211, 153))
                 col = (int(base[0] * shade), int(base[1] * shade), int(base[2] * shade))
                 for x0, y0, x1, y1, _ in segs:
@@ -887,7 +1042,7 @@ class GCodeModelAnalyzer:
                         width=2,
                     )
 
-        # 1c. Current nozzle layer on top in gold (all objects present on this layer) + Z plane
+        # 1c. Current nozzle layer on top (supports in pink, model outlines in gold) + Z plane
         draw.polygon(
             [
                 to_iso(bx0, by0, top_active_z),
@@ -897,7 +1052,20 @@ class GCodeModelAnalyzer:
             ],
             outline=(195, 165, 50),
         )
-        for segs in top_ly.obj_segments.values():
+        for n in support_names:
+            segs = top_ly.obj_segments.get(n)
+            if not segs:
+                continue
+            for x0, y0, x1, y1, _ in _thin(segs, 90):
+                draw.line(
+                    [to_iso(x0, y0, top_active_z), to_iso(x1, y1, top_active_z)],
+                    fill=self.SUPPORT_COLOR,
+                    width=1,
+                )
+        for n in model_names:
+            segs = top_ly.obj_segments.get(n)
+            if not segs:
+                continue
             for x0, y0, x1, y1, _ in segs:
                 draw.line(
                     [to_iso(x0, y0, top_active_z), to_iso(x1, y1, top_active_z)],
@@ -952,14 +1120,21 @@ class GCodeModelAnalyzer:
 
         for ly in sampled_future:
             py = int(prof_by - ly.z_height * prof_scale)
-            for b in ly.obj_bounds.values():
+            for n in draw_order:
+                b = ly.obj_bounds.get(n)
+                if b is None:
+                    continue
                 px0 = int(prof_cx + (b[0] - cx) * prof_scale)
                 px1 = int(prof_cx + (b[2] - cx) * prof_scale)
-                draw.line([(px0, py), (px1, py)], fill=(50, 62, 82), width=2)
+                fut_col = (64, 46, 70) if _is_support_name(n) else (50, 62, 82)
+                draw.line([(px0, py), (px1, py)], fill=fut_col, width=2)
 
         for ly in sampled_done:
             py = int(prof_by - ly.z_height * prof_scale)
-            for n, b in ly.obj_bounds.items():
+            for n in draw_order:
+                b = ly.obj_bounds.get(n)
+                if b is None:
+                    continue
                 px0 = int(prof_cx + (b[0] - cx) * prof_scale)
                 px1 = int(prof_cx + (b[2] - cx) * prof_scale)
                 draw.line([(px0, py), (px1, py)], fill=color_for.get(n, (55, 220, 135)), width=2)
@@ -1008,28 +1183,41 @@ class GCodeModelAnalyzer:
 
         first_layer_of: Dict[str, LayerSlice] = {}
         for ly in model.layers:
-            for n in ly.obj_segments:
-                if n not in first_layer_of:
+            for n, segs in ly.obj_segments.items():
+                if segs and n not in first_layer_of:
                     first_layer_of[n] = ly
 
-        # Objects not started yet: ghost footprint from their first layer
-        for n in names:
+        # Objects not started yet: ghost footprint from their first layer (supports behind models)
+        for n in draw_order:
             if obj_state[n][0] == "waiting" and n in first_layer_of:
+                ghost_col = (66, 48, 72) if _is_support_name(n) else (52, 64, 86)
                 for x0, y0, x1, y1, _ in _thin(first_layer_of[n].obj_segments[n], 80):
-                    draw.line([to_td(x0, y0), to_td(x1, y1)], fill=(52, 64, 86), width=1)
+                    draw.line([to_td(x0, y0), to_td(x1, y1)], fill=ghost_col, width=1)
 
-        # Started objects: their most recent layer (gold when it is the layer being printed now)
+        # Started objects: their most recent non-empty layer (supports drawn behind real objects)
+        latest_layer_of: Dict[str, LayerSlice] = {}
         remaining = {n for n in names if obj_state[n][0] != "waiting"}
         for ly in reversed(active_layers):
             if not remaining:
                 break
             for n in list(remaining):
-                if n in ly.obj_segments:
+                if ly.obj_segments.get(n):
+                    latest_layer_of[n] = ly
                     remaining.discard(n)
-                    is_current = ly is top_ly
-                    col = (255, 215, 60) if is_current else color_for.get(n, (55, 165, 115))
-                    for x0, y0, x1, y1, _ in ly.obj_segments[n]:
-                        draw.line([to_td(x0, y0), to_td(x1, y1)], fill=col, width=2 if is_current else 1)
+
+        for n in draw_order:
+            ly = latest_layer_of.get(n)
+            if ly is None:
+                continue
+            is_current = ly is top_ly
+            if _is_support_name(n):
+                col = self.SUPPORT_COLOR if is_current else (170, 82, 128)
+                for x0, y0, x1, y1, _ in _thin(ly.obj_segments[n], 140):
+                    draw.line([to_td(x0, y0), to_td(x1, y1)], fill=col, width=1)
+            else:
+                col = (255, 215, 60) if is_current else color_for.get(n, (55, 165, 115))
+                for x0, y0, x1, y1, _ in ly.obj_segments[n]:
+                    draw.line([to_td(x0, y0), to_td(x1, y1)], fill=col, width=2 if is_current else 1)
 
         if overlay:
             cam = overlay.get("camera")

@@ -86,12 +86,13 @@ if getattr(socket.getaddrinfo, "__name__", "") != "_resilient_getaddrinfo":
 SYSTEM_PROMPT = """You are an expert 3D printing quality control and failure detection vision system.
 Analyze the provided 3D printer camera snapshot(s), the Expected G-Code Model at Current Z (if provided), and printer telemetry to detect any active print failures.
 When multiple images are provided:
-- If an "Expected G-Code Model" diagram (3D isometric + front profile + top-down footprint at current Z) is included, compare the physical object on the print bed against the expected model shape, footprint dimensions, and current Z height progression.
+- If an "Expected G-Code Model" diagram (3D isometric + front profile + top-down footprint at current Z) is included, compare the physical object on the print bed against the expected model shape, footprint dimensions, and current Z height progression. Slicer support structures (if present in the G-code) are rendered in pink as "Support/other" around/under the model.
 - The final image is always the live camera snapshot(s) of the print bed.
 
 CRITICAL ANTI-FALSE-POSITIVE RULES:
 - Do NOT confuse 3D printer hardware (frame rails, belts, thick sleeved/bundled wire looms, corrugated cable harnesses, PTFE Bowden tubes, build plate text/grid, or the left-edge prime/purge line) with "spaghetti" or "filament_runout".
 - Do NOT confuse normal geometric infill (grid/gyroid/lines) or clean layer walls with "spaghetti".
+- Do NOT confuse intentional slicer support structures (vertical support columns/pillars, zigzag/grid support walls, tree/organic supports, rafts, or prime/wipe towers — shown in pink as "Support/other" in the Expected G-Code Model) with "spaghetti", "nozzle_blob", "layer_shift", or shape mismatch, even when dense supports surround or obscure the inner model silhouette. Only flag supports as a failure if they have actually detached, toppled, collapsed into chaotic unattached strands, or been knocked loose on the bed.
 - Only score "spaghetti" > 0.25 if you clearly see chaotic, unattached, tangled loops/strands of extruded plastic piling up randomly or hanging in mid-air.
 - DO carefully distinguish a thin single loose/coiled/curling filament strand or free filament tail above/beside the extruder from thick bundled cable harnesses — a thin loose loop or dangling filament end above the extruder IS a real "filament_runout" hazard even when the printed part on the bed still looks clean!
 - Do NOT flag "filament_runout" when the extruder inlet or upper filament feed path is cropped out of the camera frame, obscured, or too high in Z to see clearly — if filament is simply out of view (e.g. tall prints at high Z), score "filament_runout" = 0.0 and evaluate the print via "no_extrusion" and bed inspection instead.

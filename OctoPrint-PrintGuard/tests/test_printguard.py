@@ -1148,3 +1148,144 @@ def test_filament_runout_cv_can_be_toggled_off_live():
         loop_jpeg, PrinterContext(is_printing=True, current_z=20.8)
     )
     assert res_back_on.sub_scores.filament_runout >= 0.45
+
+
+def test_gcode_model_includes_cura_supports_in_segments_render_and_summary(tmp_path):
+    """Cura ;MESH:NONMESH + ;TYPE:SUPPORT / SUPPORT-INTERFACE must be captured and drawn in 3D, profile, and top-down."""
+    lines = [";Generated with Cura_SteamEngine 5.6.0", ";Layer height: 0.2", "M82"]
+    e = 0.0
+    for layer, z in enumerate((0.2, 0.4, 0.6, 0.8)):
+        lines.append(f";LAYER:{layer}")
+        lines.append(f"G0 Z{z}")
+        if layer == 0:
+            # Skirt under NONMESH must still be ignored
+            lines.append(";MESH:NONMESH")
+            lines.append(";TYPE:SKIRT")
+            lines.append("G0 X20.0 Y20.0")
+            e += 1.0
+            lines.append(f"G1 X200.0 Y20.0 E{e:.2f}")
+        if layer < 3:
+            lines.append(";MESH:NONMESH")
+            lines.append(";TYPE:SUPPORT" if layer < 2 else ";TYPE:SUPPORT-INTERFACE")
+            lines.append("G0 X60.0 Y80.0")
+            for sx in (60.0, 64.0, 68.0, 72.0):
+                e += 0.5
+                lines.append(f"G1 X{sx:.1f} Y140.0 E{e:.2f}")
+                e += 0.2
+                lines.append(f"G1 X{sx + 2.0:.1f} Y140.0 E{e:.2f}")
+                e += 0.5
+                lines.append(f"G1 X{sx + 2.0:.1f} Y80.0 E{e:.2f}")
+        lines.append(";MESH:figurine.stl")
+        lines.append(";TYPE:WALL-OUTER")
+        lines.append("G0 X90.0 Y90.0")
+        for x, y in ((130.0, 90.0), (130.0, 130.0), (90.0, 130.0), (90.0, 90.0)):
+            e += 0.5
+            lines.append(f"G1 X{x:.1f} Y{y:.1f} E{e:.2f}")
+    (tmp_path / "supported.gcode").write_text("\n".join(lines), encoding="utf-8")
+
+    analyzer = GCodeModelAnalyzer(uploads_dir=str(tmp_path))
+    state = analyzer.get_expected_state("supported.gcode", current_z=0.6, is_printing=True)
+    assert state is not None
+    assert "Support/other" in state.summary_text
+    assert "shown in pink" in state.summary_text
+    # Skirt (X=20..200) must NOT pollute footprint; footprint spans support (60) to model (130)
+    assert state.footprint_x_min == pytest.approx(60.0, abs=0.5)
+    assert state.footprint_x_max == pytest.approx(130.0, abs=0.5)
+
+    model = analyzer._cached_model
+    assert model is not None
+    # Every support layer has non-empty NONMESH segments
+    for idx in range(3):
+        assert len(model.layers[idx].obj_segments.get("NONMESH", [])) > 0
+        assert len(model.layers[idx].obj_segments.get("figurine.stl", [])) > 0
+
+    # Rendered JPEG contains pink support pixels in ALL three panels (3D left, Front Profile top-right, Top-Down bottom-right)
+    with Image.open(io.BytesIO(state.reference_jpeg)) as img:
+        arr = np.asarray(img.convert("RGB"))
+    # Pink support pixels have high R, low-mid G, high B (R > 110, B > 85, R - G > 40)
+    pink_mask = (arr[:, :, 0].astype(int) > 110) & (arr[:, :, 2].astype(int) > 85) & (
+        (arr[:, :, 0].astype(int) - arr[:, :, 1].astype(int)) > 40
+    )
+    assert int(np.sum(pink_mask[80:430, 18:330])) > 20, "3D panel should draw pink supports"
+    assert int(np.sum(pink_mask[60:230, 355:625])) > 10, "Front profile should draw pink supports"
+    assert int(np.sum(pink_mask[265:440, 355:625])) > 20, "Top-down panel should draw pink supports"
+
+
+def test_gcode_model_separates_prusaslicer_and_orca_supports_without_mesh_marker(tmp_path):
+    """PrusaSlicer/OrcaSlicer ;TYPE:Support material / ;TYPE:Outer wall without ;MESH:NONMESH must separate supports."""
+    lines = [
+        ";Generated with OrcaSlicer 2.1.0",
+        ";LAYER_CHANGE",
+        "G0 Z0.2",
+        ";TYPE:Outer wall",
+        "G0 X100.0 Y100.0",
+        "G1 X140.0 Y100.0 E1.0",
+        "G1 X140.0 Y140.0 E2.0",
+        "G1 X100.0 Y140.0 E3.0",
+        "G1 X100.0 Y100.0 E4.0",
+        ";TYPE:Support material",
+        "G0 X70.0 Y100.0",
+        "G1 X70.0 Y140.0 E5.0",
+        "G1 X80.0 Y140.0 E5.5",
+        "G1 X80.0 Y100.0 E6.5",
+        ";LAYER_CHANGE",
+        "G0 Z0.4",
+        ";TYPE:Outer wall",
+        "G0 X100.0 Y100.0",
+        "G1 X140.0 Y100.0 E7.5",
+        "G1 X140.0 Y140.0 E8.5",
+        "G1 X100.0 Y140.0 E9.5",
+        "G1 X100.0 Y100.0 E10.5",
+        ";TYPE:Tree support",
+        "G0 X72.0 Y110.0",
+        "G1 X78.0 Y110.0 E11.0",
+        "G1 X78.0 Y120.0 E11.5",
+        "G1 X72.0 Y120.0 E12.0",
+    ]
+    (tmp_path / "orca_part.gcode").write_text("\n".join(lines), encoding="utf-8")
+
+    analyzer = GCodeModelAnalyzer(uploads_dir=str(tmp_path))
+    state = analyzer.get_expected_state("orca_part.gcode", current_z=0.4, is_printing=True)
+    assert state is not None
+    by_name = {o["name"]: o for o in state.objects_status}
+    assert "orca_part" in by_name
+    assert "NONMESH" in by_name
+    assert by_name["NONMESH"]["label"] == "Support/other"
+    assert by_name["NONMESH"]["layers_total"] == 2
+    model = analyzer._cached_model
+    assert model is not None
+    assert len(model.layers[0].obj_segments["NONMESH"]) > 0
+    assert len(model.layers[1].obj_segments["NONMESH"]) > 0
+    assert len(model.layers[0].obj_segments["orca_part"]) > 0
+
+
+def test_gcode_model_dense_support_layer_decimates_evenly_across_full_span(tmp_path):
+    """A dense support layer (>250 strokes) must stay bounded while still covering the full X span."""
+    lines = [";Generated with Cura_SteamEngine 5.6.0", ";LAYER:0", "G0 Z0.2", ";MESH:NONMESH", ";TYPE:SUPPORT"]
+    e = 0.0
+    # 400 vertical strokes spanning X=40..200 (step 0.4mm) -> 800 moves > 250 cap
+    lines.append("G0 X40.0 Y60.0")
+    for i in range(400):
+        x = 40.0 + i * 0.4
+        y_end = 140.0 if (i % 2 == 0) else 60.0
+        e += 0.2
+        lines.append(f"G1 X{x:.2f} Y{y_end:.2f} E{e:.2f}")
+        e += 0.05
+        lines.append(f"G1 X{x + 0.4:.2f} Y{y_end:.2f} E{e:.2f}")
+    (tmp_path / "dense_sup.gcode").write_text("\n".join(lines), encoding="utf-8")
+
+    analyzer = GCodeModelAnalyzer(uploads_dir=str(tmp_path))
+    state = analyzer.get_expected_state("dense_sup.gcode", current_z=0.2, is_printing=True)
+    assert state is not None
+    segs = analyzer._cached_model.layers[0].obj_segments["NONMESH"]
+    assert 40 <= len(segs) <= 250
+    xs = [s[0] for s in segs] + [s[2] for s in segs]
+    assert min(xs) <= 45.0
+    assert max(xs) >= 190.0
+
+
+def test_vision_prompt_accounts_for_slicer_supports():
+    from octoprint_printguard.vision_providers import SYSTEM_PROMPT
+
+    assert "Support/other" in SYSTEM_PROMPT
+    assert "support" in SYSTEM_PROMPT.lower()
