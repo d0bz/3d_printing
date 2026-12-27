@@ -1289,3 +1289,219 @@ def test_vision_prompt_accounts_for_slicer_supports():
 
     assert "Support/other" in SYSTEM_PROMPT
     assert "support" in SYSTEM_PROMPT.lower()
+
+
+def test_local_cv_portrait_dark_bed_detachment_and_y_slide_invariance():
+    """Verify dark-bed portrait plastic tracking ignores bed-slinger Y-slide but catches detachment."""
+    def make_portrait_bed_frame(part_cx: int, part_cy: int, tilted: bool = False) -> bytes:
+        img = Image.new("RGB", (360, 640), (140, 140, 145))  # bright enclosure background
+        draw = ImageDraw.Draw(img)
+        # Dark PEI build plate band across y=52%..76%
+        draw.rectangle([15, 330, 345, 490], fill=(32, 32, 36))
+        if not tilted:
+            # Clean centered white circular footprint on dark bed
+            draw.ellipse([part_cx - 48, part_cy - 18, part_cx + 48, part_cy + 18], outline=(235, 235, 235), width=7)
+        else:
+            # Detached / shifted ribbon off to the left
+            draw.line([part_cx - 85, part_cy + 10, part_cx - 20, part_cy - 12, part_cx + 10, part_cy + 8], fill=(235, 235, 235), width=6)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=90)
+        return buf.getvalue()
+
+    det = LocalCVDetector(filament_runout_enabled=False)
+    base = make_portrait_bed_frame(180, 405, tilted=False)
+    res0 = det.analyze(base, context=PrinterContext(is_printing=True, current_z=0.3))
+    assert res0.status == DetectionStatus.OK
+
+    # Bed-slinger Y-slide (+18px vertical shift in image, same X=180) must stay OK
+    y_slid = make_portrait_bed_frame(180, 423, tilted=False)
+    res1 = det.analyze(y_slid, context=PrinterContext(is_printing=True, current_z=0.9))
+    assert res1.sub_scores.bed_detachment < 0.45
+
+    # Detached / shifted plastic must trigger bed_detachment failure
+    detached = make_portrait_bed_frame(120, 405, tilted=True)
+    res2 = det.analyze(detached, context=PrinterContext(is_printing=True, current_z=1.8))
+    assert res2.sub_scores.bed_detachment >= 0.65
+    assert FailureType.BED_DETACHMENT.value in res2.failure_types
+
+
+@patch("octoprint_printguard.vision_providers.requests.post")
+def test_vision_ai_sends_expected_model_baseline_and_bed_crop(mock_post):
+    mock_resp = MagicMock()
+    mock_resp.ok = True
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {
+                            "text": json.dumps(
+                                {
+                                    "status": "failure",
+                                    "confidence": 0.92,
+                                    "failure_types": ["bed_detachment"],
+                                    "sub_scores": {
+                                        "no_extrusion": 0.0,
+                                        "bed_detachment": 0.92,
+                                        "spaghetti": 0.1,
+                                        "layer_shift": 0.0,
+                                        "nozzle_blob": 0.0,
+                                        "filament_runout": 0.0,
+                                    },
+                                    "explanation": "Part detached from baseline position.",
+                                    "bounding_boxes": [],
+                                }
+                            )
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+    mock_post.return_value = mock_resp
+
+    def _jpg(w: int, h: int, color=(50, 50, 50)) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h), color).save(buf, format="JPEG")
+        return buf.getvalue()
+
+    client = VisionAIClient(provider="gemini", api_key="test-key")
+    assert client.model == "gemini-3-flash-preview"
+    ctx = PrinterContext(is_printing=True, current_z=1.8, expected_model_jpeg=_jpg(400, 300, (10, 20, 40)))
+    res = client.analyze(
+        current_jpeg=_jpg(360, 640, (30, 30, 30)),
+        reference_jpeg=_jpg(360, 640, (40, 40, 40)),
+        context=ctx,
+    )
+    assert res.status == DetectionStatus.FAILURE
+    sent_payload = mock_post.call_args.kwargs["json"]
+    parts = sent_payload["contents"][0]["parts"]
+    inline_images = [p for p in parts if "inline_data" in p]
+    # Expected model + clean baseline photo + current full snapshot + zoomed bed crop = 4 images!
+    assert len(inline_images) == 4
+
+
+def test_local_cv_portrait_large_bright_print_and_diagonal_bed_slinger_shift():
+    """Large bright prints covering >35% of bed + diagonal angled-camera Y travel must stay OK; real detachment must still fail."""
+    def make_frame(cx: int, cy: int, tall_filled: bool = False, empty: bool = False) -> bytes:
+        img = Image.new("RGB", (360, 640), (140, 140, 145))
+        draw = ImageDraw.Draw(img)
+        # Dark glass/PEI build plate band with some grey glue smudges on the right
+        draw.rectangle([10, 330, 350, 495], fill=(55, 58, 60))
+        draw.ellipse([245, 395, 315, 445], fill=(85, 88, 82))
+        if not empty:
+            if not tall_filled:
+                # Early thin white first-layer ring
+                draw.ellipse([cx - 72, cy - 22, cx + 72, cy + 22], outline=(240, 240, 240), width=7)
+            else:
+                # Tall wide bright white cylinder covering >35% of bed ROI
+                draw.rectangle([cx - 75, cy - 42, cx + 75, cy + 22], fill=(242, 242, 242))
+                draw.ellipse([cx - 75, cy - 52, cx + 75, cy - 22], fill=(245, 245, 245))
+                draw.ellipse([cx - 75, cy + 8, cx + 75, cy + 32], fill=(238, 238, 238))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=90)
+        return buf.getvalue()
+
+    det = LocalCVDetector(filament_runout_enabled=False)
+    base = make_frame(175, 415, tall_filled=False)
+    res0 = det.analyze(base, context=PrinterContext(is_printing=True, current_z=0.3))
+    assert res0.status == DetectionStatus.OK
+
+    # Tall filled white part + diagonal bed-slinger shift (up-left -16px X, -14px Y from angled camera)
+    grown_and_slid = make_frame(159, 401, tall_filled=True)
+    res1 = det.analyze(grown_and_slid, context=PrinterContext(is_printing=True, current_z=13.8))
+    assert res1.sub_scores.bed_detachment < 0.45
+    assert FailureType.BED_DETACHMENT.value not in res1.failure_types
+
+    # Completely knocked off bed must still trigger bed_detachment failure
+    knocked_off = make_frame(175, 415, empty=True)
+    res2 = det.analyze(knocked_off, context=PrinterContext(is_printing=True, current_z=14.4))
+    assert res2.sub_scores.bed_detachment >= 0.70
+    assert FailureType.BED_DETACHMENT.value in res2.failure_types
+
+
+@patch("octoprint_printguard.vision_providers.requests.post")
+def test_vision_ai_prompt_handles_angled_bed_slinger_baseline_z_and_advisory_local_hint(mock_post):
+    from octoprint_printguard.vision_providers import SYSTEM_PROMPT, build_user_prompt
+
+    # Prompt must account for angled bed-slinger diagonal motion, bed landmarks, glue smudges, and advisory local hints
+    lower = SYSTEM_PROMPT.lower()
+    assert "off-center or angled camera" in lower
+    assert "diagonally" in lower
+    assert "glue-stick" in lower
+    assert "unverified local pixel heuristic hint" in lower
+
+    # Local hint must be advisory and must not inject raw false-narrative explanation text
+    hint = DetectionResult(
+        status=DetectionStatus.FAILURE,
+        confidence=0.95,
+        failure_types=[FailureType.BED_DETACHMENT.value],
+        sub_scores=SubScores(bed_detachment=0.95),
+        explanation="Print detached/shifted from build plate anchor (overlap dropped to 0%, delta X=100.0%).",
+    )
+    prompt_txt = build_user_prompt(
+        context=PrinterContext(is_printing=True, current_z=13.8),
+        local_hint=hint,
+    )
+    assert "Unverified Local Pixel Heuristic Hint" in prompt_txt
+    assert "overlap dropped to 0%" not in prompt_txt
+
+    # HybridDetector must keep baseline Z frozen at the baseline photo's Z and include it in the baseline caption
+    mock_resp = MagicMock()
+    mock_resp.ok = True
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {
+                            "text": json.dumps(
+                                {
+                                    "status": "ok",
+                                    "confidence": 0.05,
+                                    "failure_types": [],
+                                    "sub_scores": {"bed_detachment": 0.05},
+                                    "explanation": "Firmly adhered to the build plate.",
+                                    "bounding_boxes": [],
+                                }
+                            )
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+    mock_post.return_value = mock_resp
+
+    def _jpg(color=(50, 50, 50)) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (360, 640), color).save(buf, format="JPEG")
+        return buf.getvalue()
+
+    client = VisionAIClient(provider="gemini", api_key="test-key")
+    hybrid = HybridDetector(
+        mode="hybrid",
+        vision_client=client,
+        vision_ai_periodic_interval=1,
+    )
+    # Check 1 at Z=0.60mm establishes baseline photo and baseline Z
+    hybrid.analyze(_jpg((40, 40, 40)), PrinterContext(is_printing=True, current_z=0.6))
+    # Check 2 at Z=4.00mm advances _reference_z, while _baseline_reference_z stays at 0.60mm
+    hybrid.analyze(_jpg((45, 45, 45)), PrinterContext(is_printing=True, current_z=4.0))
+    # Check 3 at Z=13.80mm sends the baseline photo captioned with Z=0.60mm
+    hybrid.analyze(_jpg((50, 50, 50)), PrinterContext(is_printing=True, current_z=13.8))
+
+    sent_parts = mock_post.call_args.kwargs["json"]["contents"][0]["parts"]
+    text_parts = "\n".join(p.get("text", "") for p in sent_parts if "text" in p)
+    assert "at Z=0.60mm" in text_parts
+    assert "different Y position" in text_parts
+
+    # In vision_ai_only mode (Local CV OFF), local_hint must not be forwarded to Vision AI
+    vision_only = HybridDetector(mode="vision_ai_only", vision_client=client)
+    vision_only.local_detector.analyze = MagicMock(return_value=hint)  # type: ignore[method-assign]
+    vision_only.analyze(_jpg((50, 50, 50)), PrinterContext(is_printing=True, current_z=18.0))
+    vo_parts = mock_post.call_args.kwargs["json"]["contents"][0]["parts"]
+    vo_text = "\n".join(p.get("text", "") for p in vo_parts if "text" in p)
+    assert "bed_detachment=0.95" not in vo_text

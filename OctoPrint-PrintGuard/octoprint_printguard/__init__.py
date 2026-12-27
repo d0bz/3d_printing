@@ -261,7 +261,7 @@ class PrintGuardPlugin(
             # Vision AI provider configuration
             "vision_provider": "gemini",  # "gemini", "openai", "ollama"
             "vision_api_key": "",
-            "vision_model": "gemini-3.1-flash-lite",
+            "vision_model": "gemini-3-flash-preview",
             "vision_api_base_url": "",
             # External Notifications & Webhooks
             "notify_on_warning": False,
@@ -328,7 +328,7 @@ class PrintGuardPlugin(
         sensitivity = float(self._get_setting("sensitivity", 1.0))
         onnx_path = str(self._get_setting("onnx_model_path", ""))
 
-        raw_model = str(self._get_setting("vision_model", "gemini-3.1-flash-lite")).strip()
+        raw_model = str(self._get_setting("vision_model", "gemini-3-flash-preview")).strip()
 
         local_detector = LocalCVDetector(
             warning_threshold=warning_th,

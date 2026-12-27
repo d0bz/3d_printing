@@ -134,6 +134,9 @@ class LocalCVDetector:
         self._base_footprint_mask: Optional[np.ndarray] = None
         self._base_centroid_x: Optional[float] = None
         self._base_bottom_y: Optional[float] = None
+        self._bed_plastic_baseline: Optional[np.ndarray] = None
+        self._bed_plastic_cx: Optional[float] = None
+        self._bed_bg_polarity: Optional[int] = None
         self._stagnant_z_steps: int = 0
         self._stagnant_counted_z: Optional[float] = None
 
@@ -156,6 +159,9 @@ class LocalCVDetector:
         self._base_footprint_mask = None
         self._base_centroid_x = None
         self._base_bottom_y = None
+        self._bed_plastic_baseline = None
+        self._bed_plastic_cx = None
+        self._bed_bg_polarity = None
         self._stagnant_z_steps = 0
         self._stagnant_counted_z = None
 
@@ -188,11 +194,20 @@ class LocalCVDetector:
                 bboxes.extend(onnx_boxes)
                 notes.append(f"ONNX model detected defect (score {onnx_score:.2f}).")
 
+        # Aspect-ratio-preserving grayscale for bed-surface plastic tracking and upper filament feed inspection
+        aspect_gray: Optional[np.ndarray] = None
+        try:
+            aspect_gray = decode_image_to_gray_aspect(current_jpeg)
+        except Exception:
+            aspect_gray = None
+
         # Foreground / object mask estimation in build volume (y: 18% to 90%, x: 10% to 90%)
         fg_mask = self._estimate_foreground_mask(gray, mag)
 
         # 2. Bed Detachment / Warping Detection
-        bed_score, bed_box, bed_note = self._detect_bed_detachment(gray, fg_mask)
+        bed_score, bed_box, bed_note = self._detect_bed_detachment(
+            gray, fg_mask, aspect_gray=aspect_gray
+        )
         if bed_box and bed_score >= self.warning_threshold:
             bboxes.append(bed_box)
         if bed_note:
@@ -217,7 +232,7 @@ class LocalCVDetector:
         # 5. Upper Filament Feed / Loose Coil / Imminent Runout Detection
         upper_gray: Optional[np.ndarray] = None
         if self.filament_runout_enabled:
-            upper_gray = decode_image_to_gray_aspect(current_jpeg)
+            upper_gray = aspect_gray if aspect_gray is not None else decode_image_to_gray_aspect(current_jpeg)
             runout_score, runout_box, runout_note = self._detect_filament_runout(upper_gray)
         else:
             runout_score, runout_box, runout_note = 0.0, None, ""
@@ -410,14 +425,162 @@ class LocalCVDetector:
         )
         return score, bbox
 
+    def _detect_bed_plastic_detachment(
+        self,
+        aspect_gray: np.ndarray,
+    ) -> Tuple[float, Optional[BoundingBox], str]:
+        """
+        Bed-surface-relative plastic footprint tracker with bed-slinger Y-slide invariance.
+        Uses local bed median + MAD (not enclosure corners) to isolate printed plastic on the
+        build plate, then finds the best vertical-shift-aligned overlap so moving-bed Y travel
+        does not false-trigger while detachment, lifting, and horizontal shifts trigger cleanly.
+        """
+        ah, aw = aspect_gray.shape
+        if ah < 60 or aw < 60:
+            return 0.0, None, ""
+
+        # Downscale cleanly to ~240px width for fast, noise-resistant matching
+        target_w = min(240, aw)
+        scale = float(target_w) / float(aw)
+        nh = max(40, int(round(ah * scale)))
+        if HAS_CV2:
+            g = cv2.resize(aspect_gray, (target_w, nh), interpolation=cv2.INTER_AREA).astype(np.float32)
+        else:
+            resample = getattr(Image, "Resampling", Image).BILINEAR
+            g = np.asarray(
+                Image.fromarray(aspect_gray).resize((target_w, nh), resample), dtype=np.float32
+            )
+
+        is_portrait = nh > target_w
+        y0_frac, y1_frac = (0.54, 0.74) if is_portrait else (0.60, 0.90)
+        x0_frac, x1_frac = 0.08, 0.92
+        y0, y1 = int(nh * y0_frac), int(nh * y1_frac)
+        x0, x1 = int(target_w * x0_frac), int(target_w * x1_frac)
+        bed = g[y0:y1, x0:x1]
+        if bed.size < 200:
+            return 0.0, None, ""
+
+        bh, bw = bed.shape
+        # Estimate bare build-plate background from border strips (left/right 12%, bottom 15%)
+        # so large/tall bright prints covering 30-45% of the bed center cannot blow up MAD and
+        # zero out the plastic mask.
+        side_w = max(4, int(round(bw * 0.12)))
+        bot_h = max(4, int(round(bh * 0.15)))
+        border = np.concatenate(
+            [
+                bed[:, :side_w].ravel(),
+                bed[:, bw - side_w :].ravel(),
+                bed[bh - bot_h :, :].ravel(),
+            ]
+        )
+        bg_med = float(np.median(border))
+        bg_mad = float(np.median(np.abs(border - bg_med))) * 1.4826
+        thresh = min(75.0, max(42.0, 3.0 * bg_mad))
+
+        if self._bed_bg_polarity is None:
+            # On dark build plates (PEI/glass, bg_med < 95), focus on brighter filament pixels
+            # so dark toolhead shadows don't pollute the footprint; on light plates, detect either.
+            polarity = 1 if bg_med < 95.0 else 0
+        else:
+            polarity = self._bed_bg_polarity
+
+        if polarity == 1:
+            plastic = (bed - bg_med) > thresh
+        else:
+            plastic = np.abs(bed - bg_med) > thresh
+
+        px_count = int(np.sum(plastic))
+        ys, xs = np.where(plastic)
+        cur_cx = (float(np.mean(xs)) / bw) if px_count >= 25 else None
+
+        if self._bed_plastic_baseline is None:
+            min_base_px = max(60, int(bed.size * 0.015))
+            if px_count >= min_base_px and cur_cx is not None:
+                self._bed_plastic_baseline = plastic.copy()
+                self._bed_plastic_cx = cur_cx
+                self._bed_bg_polarity = polarity
+            return 0.0, None, ""
+
+        if self._bed_plastic_baseline.shape != plastic.shape:
+            self._bed_plastic_baseline = plastic.copy()
+            self._bed_plastic_cx = cur_cx
+            self._bed_bg_polarity = polarity
+            return 0.0, None, ""
+
+        base_m = self._bed_plastic_baseline
+        base_px = max(1, int(np.sum(base_m)))
+        max_dy = max(6, int(round(bh * 0.16)))
+        # Allow a bounded horizontal shift alongside vertical Y-travel because an angled /
+        # off-center camera projects bed-slinger Y motion diagonally (both dy and dx).
+        max_dx = max(4, int(round(bw * 0.09)))
+        dx_step = 2 if max_dx >= 8 else 1
+
+        # Find best 2D shift-aligned overlap (invariant to bed-slinger Y-axis travel & perspective)
+        best_ov = 0.0
+        for dy in range(-max_dy, max_dy + 1):
+            if dy >= 0:
+                a_y = base_m[: bh - dy, :]
+                b_y = plastic[dy:, :]
+            else:
+                a_y = base_m[-dy:, :]
+                b_y = plastic[: bh + dy, :]
+            if a_y.size == 0:
+                continue
+            for dx_px in range(-max_dx, max_dx + 1, dx_step):
+                if dx_px >= 0:
+                    a = a_y[:, : bw - dx_px]
+                    b = b_y[:, dx_px:]
+                else:
+                    a = a_y[:, -dx_px:]
+                    b = b_y[:, : bw + dx_px]
+                if a.size == 0:
+                    continue
+                ov = float(np.sum(np.logical_and(a, b))) / float(base_px)
+                if ov > best_ov:
+                    best_ov = ov
+
+        dx = (
+            abs(cur_cx - self._bed_plastic_cx)
+            if (cur_cx is not None and self._bed_plastic_cx is not None)
+            else 1.0
+        )
+
+        score = 0.0
+        note = ""
+        if best_ov < 0.35:
+            score = min(1.0, 0.62 + (0.38 - best_ov) * 1.15)
+            note = (
+                f"Print detached/shifted from build plate anchor "
+                f"(aligned footprint overlap dropped to {best_ov * 100:.0f}%, delta X={dx * 100:.1f}%)."
+            )
+        elif dx >= 0.14 and best_ov < 0.55:
+            score = min(1.0, 0.52 + (dx - 0.10) * 2.5)
+            note = (
+                f"Print shifted horizontally on build plate "
+                f"(delta X={dx * 100:.1f}%, aligned overlap {best_ov * 100:.0f}%)."
+            )
+
+        bbox = None
+        if score >= self.warning_threshold:
+            bbox = BoundingBox(
+                x_min=x0_frac,
+                y_min=y0_frac,
+                x_max=x1_frac,
+                y_max=y1_frac,
+                label=FailureType.BED_DETACHMENT.value,
+                confidence=score,
+            )
+        return score, bbox, note
+
     def _detect_bed_detachment(
         self,
         gray: np.ndarray,
         fg_mask: np.ndarray,
+        aspect_gray: Optional[np.ndarray] = None,
     ) -> Tuple[float, Optional[BoundingBox], str]:
         """
         Detect print coming off the build plate (bed detachment / warping / part displacement).
-        Monitors the lower build-plate zone (y: 62%..90%) across frames:
+        Monitors the lower build-plate zone across frames:
           - Establishes baseline base footprint and bottom contact boundary.
           - Detects if the part's base shifts horizontally, vanishes from its anchor footprint,
             or curls/warps upward at the bottom corners.
@@ -439,13 +602,29 @@ class LocalCVDetector:
             cur_centroid_x = None
             cur_bottom_y = None
 
+        plastic_score = 0.0
+        plastic_box: Optional[BoundingBox] = None
+        plastic_note = ""
+        is_portrait_aspect = (
+            aspect_gray is not None and aspect_gray.shape[0] > aspect_gray.shape[1]
+        )
+        if aspect_gray is not None:
+            plastic_score, plastic_box, plastic_note = self._detect_bed_plastic_detachment(
+                aspect_gray
+            )
+            # On portrait phone streams, once the shift-invariant bed-surface tracker has a
+            # baseline, trust it directly instead of the non-Y-invariant fg_mask fallback
+            # (which sees the moving bed front edge and leveling wheels at y=62%..90%).
+            if is_portrait_aspect and self._bed_plastic_baseline is not None:
+                return plastic_score, plastic_box, plastic_note
+
         # Establish baseline once the first layers are clearly visible on the bed
         if self._base_footprint_mask is None:
             if cur_centroid_x is not None and fg_pixels >= int(total_base_pixels * 0.03):
                 self._base_footprint_mask = base_mask.copy()
                 self._base_centroid_x = cur_centroid_x
                 self._base_bottom_y = cur_bottom_y
-            return 0.0, None, ""
+            return plastic_score, plastic_box, plastic_note
 
         # Compare current base region against baseline anchor footprint
         baseline_pixels = max(1, int(np.sum(self._base_footprint_mask)))
@@ -490,6 +669,9 @@ class LocalCVDetector:
                 label=FailureType.BED_DETACHMENT.value,
                 confidence=score,
             )
+
+        if plastic_score > score:
+            return plastic_score, plastic_box, plastic_note
         return score, bbox, note
 
     def _detect_no_extrusion(
@@ -898,6 +1080,8 @@ class HybridDetector:
         self.escalation_threshold = escalation_threshold
         self.vision_ai_periodic_interval = max(1, int(vision_ai_periodic_interval))
         self._check_counter: int = 0
+        self._baseline_reference_jpeg: Optional[bytes] = None
+        self._baseline_reference_z: Optional[float] = None
         self._reference_jpeg: Optional[bytes] = None
         self._reference_z: Optional[float] = None
         self.last_local_result: Optional[DetectionResult] = None
@@ -905,6 +1089,8 @@ class HybridDetector:
 
     def reset_state(self) -> None:
         self._check_counter = 0
+        self._baseline_reference_jpeg = None
+        self._baseline_reference_z = None
         self._reference_jpeg = None
         self._reference_z = None
         self.local_detector.reset_state()
@@ -942,9 +1128,14 @@ class HybridDetector:
                 try:
                     ai_res = self.vision_client.analyze(  # type: ignore[union-attr]
                         current_jpeg=current_jpeg,
-                        reference_jpeg=self._reference_jpeg,
+                        reference_jpeg=self._baseline_reference_jpeg or self._reference_jpeg,
                         context=context,
-                        local_hint=local_result,
+                        local_hint=None,
+                        baseline_z=(
+                            self._baseline_reference_z
+                            if self._baseline_reference_jpeg is not None
+                            else self._reference_z
+                        ),
                     )
                     self.last_vision_ok = True
                     self._update_reference_jpeg(current_jpeg, context, ai_res)
@@ -972,9 +1163,14 @@ class HybridDetector:
                 try:
                     ai_res = self.vision_client.analyze(  # type: ignore[union-attr]
                         current_jpeg=current_jpeg,
-                        reference_jpeg=self._reference_jpeg,
+                        reference_jpeg=self._baseline_reference_jpeg or self._reference_jpeg,
                         context=context,
                         local_hint=local_result,
+                        baseline_z=(
+                            self._baseline_reference_z
+                            if self._baseline_reference_jpeg is not None
+                            else self._reference_z
+                        ),
                     )
                     merged = self._merge_results(local_result, ai_res)
                     self.last_vision_ok = True
@@ -1082,6 +1278,10 @@ class HybridDetector:
                     )
                 except Exception:
                     pass
+
+        if self._baseline_reference_jpeg is None and result.status == DetectionStatus.OK:
+            self._baseline_reference_jpeg = current_jpeg
+            self._baseline_reference_z = context.current_z if context else None
 
         if self._reference_jpeg is None:
             self._reference_jpeg = current_jpeg
