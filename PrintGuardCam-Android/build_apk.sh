@@ -2,7 +2,10 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SDK_ROOT="/tmp/android-sdk"
+SDK_ROOT="/home/d0bz/android-sdk"
+if [ ! -d "$SDK_ROOT/platforms/android-34" ] && [ -d "/tmp/android-sdk/platforms/android-34" ]; then
+    SDK_ROOT="/tmp/android-sdk"
+fi
 BUILD_TOOLS="$SDK_ROOT/build-tools/34.0.0"
 PLATFORM="$SDK_ROOT/platforms/android-34/android.jar"
 
@@ -19,7 +22,7 @@ javac --release 11 \
 
 echo "[2/5] Converting bytecode to DEX (d8)..."
 jar cf "$OUT_DIR/classes.jar" -C "$OUT_DIR/classes" .
-"$BUILD_TOOLS/d8" --lib "$PLATFORM" --min-api 24 --output "$OUT_DIR/dex" "$OUT_DIR/classes.jar"
+"$BUILD_TOOLS/d8" --lib "$PLATFORM" --min-api 21 --output "$OUT_DIR/dex" "$OUT_DIR/classes.jar"
 
 echo "[3/5] Packaging AndroidManifest.xml with aapt2..."
 "$BUILD_TOOLS/aapt2" link \
