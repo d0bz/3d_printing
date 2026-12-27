@@ -1,0 +1,70 @@
+.printresume-container {
+    padding: 4px 0;
+}
+
+.printresume-header h3 {
+    margin-top: 0;
+}
+
+.printresume-top-actions {
+    padding-top: 6px;
+}
+
+.printresume-alert {
+    padding: 12px 14px;
+}
+
+.printresume-meta-line {
+    margin-top: 4px;
+    font-size: 13px;
+}
+
+.printresume-error-line {
+    margin-top: 4px;
+    font-family: monospace;
+    font-size: 12px;
+}
+
+.printresume-stats-row {
+    margin-top: 6px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    font-size: 13px;
+}
+
+.printresume-btn-bar {
+    margin-top: 12px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.printresume-summary-table th {
+    width: 32%;
+    background-color: #f7f7f7;
+}
+
+.printresume-code-preview {
+    max-height: 290px;
+    overflow-y: auto;
+    font-size: 11px;
+    line-height: 1.35;
+    background-color: #1e1e1e;
+    color: #e6e6e6;
+    border-radius: 4px;
+    padding: 8px 10px;
+}
+
+.printresume-safety-box {
+    margin-top: 10px;
+    padding: 8px 12px;
+    background: #fcf8e3;
+    border: 1px solid #fbeed5;
+    border-radius: 4px;
+    font-size: 12px;
+}
+
+.printresume-safety-box ul {
+    margin: 4px 0 0 18px;
+}

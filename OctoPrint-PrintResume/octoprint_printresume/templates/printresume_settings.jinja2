@@ -1,0 +1,69 @@
+<form class="form-horizontal">
+    <h4>PrintResume Settings</h4>
+
+    <div class="control-group">
+        <label class="control-label">Checkpoint Interval (sec)</label>
+        <div class="controls">
+            <input type="number" step="1" min="1" max="60" class="input-mini"
+                   data-bind="value: settings.plugins.printresume.checkpoint_interval_s" />
+            <span class="help-block">How often live print position is flushed to disk (crash/error events always flush immediately).</span>
+        </div>
+    </div>
+
+    <div class="control-group">
+        <label class="control-label">Default Resume Mode</label>
+        <div class="controls">
+            <select data-bind="value: settings.plugins.printresume.default_mode">
+                <option value="planner_backed_feature">Smart (Planner Buffer Backoff + Feature Boundary)</option>
+                <option value="exact_line">Exact Line (with Planner Buffer Backoff)</option>
+                <option value="current_layer">Restart Interrupted Layer</option>
+                <option value="next_layer">Skip to Next Layer</option>
+            </select>
+        </div>
+    </div>
+
+    <div class="control-group">
+        <label class="control-label">Default Z Clearance (mm)</label>
+        <div class="controls">
+            <input type="number" step="1" min="2" max="50" class="input-mini"
+                   data-bind="value: settings.plugins.printresume.default_z_clearance_mm" />
+            <span class="help-block">Upward clearance before running <code>G28 X Y</code> and traveling to the resume point.</span>
+        </div>
+    </div>
+
+    <div class="control-group">
+        <label class="control-label">Default Off-Part Prime (mm)</label>
+        <div class="controls">
+            <input type="number" step="0.5" min="0" max="20" class="input-mini"
+                   data-bind="value: settings.plugins.printresume.default_prime_mm" />
+            <span class="help-block">Set to 0 to skip off-part priming, or 2-3mm to purge oozed air from the nozzle at X5 Y5.</span>
+        </div>
+    </div>
+
+    <div class="control-group">
+        <label class="control-label">Auto Keep Bed Warm</label>
+        <div class="controls">
+            <label class="checkbox">
+                <input type="checkbox" data-bind="checked: settings.plugins.printresume.auto_keep_bed_warm" />
+                Automatically send <code>M140 S&lt;bed_temp&gt;</code> on reconnect after a recent crash so the part stays adhered
+            </label>
+        </div>
+    </div>
+
+    <div class="control-group">
+        <label class="control-label">Keep-Warm Max Age (min)</label>
+        <div class="controls">
+            <input type="number" step="5" min="1" max="240" class="input-mini"
+                   data-bind="value: settings.plugins.printresume.keep_warm_max_age_min" />
+            <span class="help-block">Only auto-heat the bed if reconnect occurs within this many minutes of the halt.</span>
+        </div>
+    </div>
+
+    <div class="control-group">
+        <label class="control-label">Output Filename Prefix</label>
+        <div class="controls">
+            <input type="text" class="input-medium"
+                   data-bind="value: settings.plugins.printresume.output_prefix" />
+        </div>
+    </div>
+</form>

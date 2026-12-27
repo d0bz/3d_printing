@@ -7,6 +7,7 @@ A complete 3D print failure detection suite for OctoPrint combining **Local Comp
 | Directory | Description |
 | :--- | :--- |
 | [`OctoPrint-PrintGuard/`](./OctoPrint-PrintGuard) | OctoPrint plugin for real-time camera inspection (detects air printing / no extrusion, bed detachment / warping, spaghetti, layer shifts, and nozzle blobs) with automatic print pause and Discord / Telegram / Pushover / Webhook notifications. |
+| [`OctoPrint-PrintResume/`](./OctoPrint-PrintResume) | Standalone OctoPrint crash & thermal-runaway print recovery plugin: live G-code/planner-buffer checkpointing, auto bed-keep-warm on reconnect, `octoprint.log` fallback scanner, and one-click safe XY-only-homing (`G28 X Y`) recovery G-code generation. |
 | [`PrintGuardCam-Android/`](./PrintGuardCam-Android) | Lightweight Android IP Camera app ([`PrintGuardCam.apk`](./PrintGuardCam-Android/PrintGuardCam.apk)) that turns any Android phone into an OctoPrint-compatible MJPEG stream & snapshot server with wake-lock, OLED screen dimmer, remote flashlight/torch API, and one-tap OctoPrint pairing. |
 
 ---

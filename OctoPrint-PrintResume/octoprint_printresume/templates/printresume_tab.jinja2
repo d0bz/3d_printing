@@ -1,0 +1,254 @@
+<div class="printresume-container">
+    <div class="row-fluid printresume-header">
+        <div class="span8">
+            <h3>
+                <i class="fa fa-undo"></i> PrintResume — Crash &amp; Runaway Recovery
+                <span class="label" data-bind="css: statusBadgeClass, text: statusBadgeText"></span>
+            </h3>
+            <p class="muted">
+                Continuously tracks live G-code position, extrusion, temperatures, and Marlin planner buffer depth so halted prints can be resumed safely without homing Z.
+            </p>
+        </div>
+        <div class="span4 text-right printresume-top-actions">
+            <button class="btn btn-small" data-bind="click: refreshStatus, disable: isBusy">
+                <i class="fa fa-refresh"></i> Refresh
+            </button>
+            <button class="btn btn-small btn-info" data-bind="click: scanLog, disable: isBusy"
+                    title="Scan ~/.octoprint/logs/octoprint.log for the most recent firmware error dump">
+                <i class="fa fa-search"></i> Scan octoprint.log
+            </button>
+        </div>
+    </div>
+
+    <!-- Active Alert Banner for Recoverable Interrupted Print -->
+    <div class="alert alert-error printresume-alert" data-bind="visible: isRecoverable">
+        <div class="row-fluid">
+            <div class="span8">
+                <strong><i class="fa fa-exclamation-triangle"></i> Interrupted Print Ready to Recover!</strong>
+                <div class="printresume-meta-line">
+                    File: <code data-bind="text: checkpointFile"></code>
+                    &nbsp;|&nbsp;
+                    Z: <strong data-bind="text: checkpointZText"></strong>
+                    &nbsp;|&nbsp;
+                    E: <strong data-bind="text: checkpointEText"></strong>
+                    &nbsp;|&nbsp;
+                    Planner Buffer: <strong data-bind="text: checkpointBufText"></strong>
+                </div>
+                <div class="printresume-error-line" data-bind="visible: checkpointError">
+                    Error: <span data-bind="text: checkpointError"></span>
+                </div>
+            </div>
+            <div class="span4 text-right">
+                <button class="btn btn-warning" data-bind="click: keepWarm, disable: isBusy() || !isOperational()"
+                        title="Immediately send M140/M104 to hold the halted print's bed & nozzle temperatures">
+                    <i class="fa fa-fire"></i> Keep Bed &amp; Nozzle Warm
+                </button>
+                <button class="btn btn-small" data-bind="click: dismissCheckpoint, disable: isBusy"
+                        title="Dismiss this crash checkpoint">
+                    <i class="fa fa-times"></i> Dismiss
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Live Printing Telemetry Card -->
+    <div class="well well-small printresume-live-card" data-bind="visible: checkpointStatus() === 'printing'">
+        <strong><i class="fa fa-spinner fa-spin"></i> Live Checkpointing Active</strong>
+        <span class="pull-right muted" data-bind="text: 'Commands sent: ' + commandsSent()"></span>
+        <div class="printresume-stats-row">
+            <span>File: <code data-bind="text: checkpointFile"></code></span>
+            <span>Z: <strong data-bind="text: checkpointZText"></strong></span>
+            <span>E: <strong data-bind="text: checkpointEText"></strong></span>
+            <span>Fan: <strong data-bind="text: checkpointFanText"></strong></span>
+            <span>Bed/Nozzle: <strong data-bind="text: checkpointTempsText"></strong></span>
+            <span>Planner Buffer: <strong data-bind="text: checkpointBufText"></strong></span>
+        </div>
+    </div>
+
+    <!-- Recovery Builder Form -->
+    <div class="row-fluid">
+        <div class="span6">
+            <div class="well well-small">
+                <h4><i class="fa fa-sliders"></i> Recovery Parameters</h4>
+
+                <div class="control-group">
+                    <label class="control-label">Source G-Code File</label>
+                    <div class="controls">
+                        <select class="input-block-level"
+                                data-bind="options: localFiles, value: selectedFile, optionsCaption: '-- Select local G-code file --'">
+                        </select>
+                    </div>
+                </div>
+
+                <div class="control-group">
+                    <label class="control-label">Resume Mode</label>
+                    <div class="controls">
+                        <select class="input-block-level"
+                                data-bind="options: modeOptions, optionsText: 'label', optionsValue: 'id', value: resumeMode">
+                        </select>
+                    </div>
+                </div>
+
+                <div class="row-fluid">
+                    <div class="span6">
+                        <label>Manual Z Lift (mm)
+                            <i class="fa fa-question-circle muted"
+                               title="If you manually raised Z after the halt (e.g. +10mm via LCD), enter that height here so G92 Z matches physical nozzle height."></i>
+                        </label>
+                        <input type="number" step="0.1" class="input-block-level" data-bind="value: manualZLiftMm" />
+                    </div>
+                    <div class="span6">
+                        <label>Micro Z Offset Adj (mm)
+                            <i class="fa fa-question-circle muted"
+                               title="Fine Z tweak (+ raises nozzle slightly, - lowers nozzle closer to print, e.g. if leadscrew sagged)."></i>
+                        </label>
+                        <input type="number" step="0.05" class="input-block-level" data-bind="value: zOffsetAdjustMm" />
+                    </div>
+                </div>
+
+                <div class="row-fluid">
+                    <div class="span4">
+                        <label>Z Clearance (mm)</label>
+                        <input type="number" step="1" min="2" class="input-block-level" data-bind="value: zClearanceMm" />
+                    </div>
+                    <div class="span4">
+                        <label>Buffer Backoff
+                            <i class="fa fa-question-circle muted"
+                               title="Leave blank to auto-compute from Marlin planner P# count."></i>
+                        </label>
+                        <input type="number" step="1" min="0" class="input-block-level" placeholder="Auto" data-bind="value: backoffLines" />
+                    </div>
+                    <div class="span4">
+                        <label>Off-Part Prime (mm)</label>
+                        <input type="number" step="0.5" min="0" class="input-block-level" data-bind="value: primeMm" />
+                    </div>
+                </div>
+
+                <div class="row-fluid">
+                    <div class="span4">
+                        <label>Bed Temp Override</label>
+                        <input type="number" step="1" min="0" class="input-block-level" placeholder="Original" data-bind="value: bedTempOverride" />
+                    </div>
+                    <div class="span4">
+                        <label>Nozzle Temp Override</label>
+                        <input type="number" step="1" min="0" class="input-block-level" placeholder="Original" data-bind="value: toolTempOverride" />
+                    </div>
+                    <div class="span4">
+                        <label>Fan (0-255)</label>
+                        <input type="number" step="5" min="0" max="255" class="input-block-level" placeholder="Original" data-bind="value: fanSpeedOverride" />
+                    </div>
+                </div>
+
+                <div class="row-fluid">
+                    <div class="span6">
+                        <label>Manual Line Override (optional)</label>
+                        <input type="number" step="1" min="1" class="input-block-level" placeholder="Auto from checkpoint" data-bind="value: customLine" />
+                    </div>
+                    <div class="span6">
+                        <label>Manual Z Height Override (mm)</label>
+                        <input type="number" step="0.1" min="0.1" class="input-block-level" placeholder="Auto from checkpoint" data-bind="value: customZ" />
+                    </div>
+                </div>
+
+                <div class="control-group" style="margin-top: 6px;">
+                    <label class="checkbox">
+                        <input type="checkbox" data-bind="checked: forceRestoreAbl" />
+                        Force <code>M420 S1</code> after <code>G28 X Y</code> (leave unchecked to match original file)
+                    </label>
+                </div>
+
+                <div class="printresume-btn-bar">
+                    <button class="btn btn-primary" data-bind="click: previewRecovery, disable: isBusy() || !selectedFile()">
+                        <i class="fa fa-eye"></i> Preview Recovery G-Code
+                    </button>
+                    <button class="btn btn-success" data-bind="click: function() { generateRecovery(false); }, disable: isBusy() || !selectedFile()">
+                        <i class="fa fa-file-code-o"></i> Generate File
+                    </button>
+                    <button class="btn btn-danger"
+                            data-bind="click: function() { generateRecovery(true); }, disable: isBusy() || !selectedFile() || isPrinting() || !isOperational()">
+                        <i class="fa fa-play"></i> Generate &amp; Print Now
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Preview & Safety Checklist Panel -->
+        <div class="span6">
+            <div class="well well-small">
+                <h4><i class="fa fa-code"></i> Recovery Preview</h4>
+
+                <div class="alert alert-info" data-bind="visible: !previewResult() && !lastFeedback()">
+                    Click <strong>Preview Recovery G-Code</strong> to inspect the exact resume line, Z clearance, and XY-only homing header before generating or printing.
+                </div>
+
+                <div class="alert" data-bind="visible: lastFeedback, css: lastFeedbackClass">
+                    <span data-bind="text: lastFeedback"></span>
+                </div>
+
+                <div data-bind="with: previewResult">
+                    <table class="table table-condensed table-bordered printresume-summary-table">
+                        <tbody>
+                            <tr>
+                                <th>Output File</th>
+                                <td><code data-bind="text: output_filename"></code></td>
+                            </tr>
+                            <tr>
+                                <th>Resume Point</th>
+                                <td>
+                                    Layer <strong data-bind="text: layer !== null ? layer : '?'"></strong>,
+                                    Line <strong data-bind="text: resume_line"></strong>
+                                    (halt line <span data-bind="text: matched_line"></span>, backoff <span data-bind="text: backoff_used"></span>)
+                                </td>
+                            </tr>
+                            <tr>
+                                <th>Coordinates</th>
+                                <td>
+                                    X=<strong data-bind="text: resume_x"></strong>
+                                    Y=<strong data-bind="text: resume_y"></strong>
+                                    Z=<strong data-bind="text: resume_z"></strong>mm
+                                    (G92 Z<span data-bind="text: assumed_physical_z"></span> → lift Z<span data-bind="text: clearance_z"></span>)
+                                </td>
+                            </tr>
+                            <tr>
+                                <th>Extruder &amp; Temps</th>
+                                <td>
+                                    E=<strong data-bind="text: resume_e"></strong> (<span data-bind="text: e_mode"></span>)
+                                    | Bed <strong data-bind="text: bed_temp"></strong>°C
+                                    | Nozzle <strong data-bind="text: tool_temp"></strong>°C
+                                    | Fan <strong data-bind="text: fan_speed"></strong>
+                                </td>
+                            </tr>
+                            <tr>
+                                <th>Remaining</th>
+                                <td>
+                                    <strong data-bind="text: remaining_lines"></strong> lines
+                                    (<span data-bind="text: percent_remaining"></span>% of print)
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+
+                    <div class="alert alert-warning" data-bind="visible: warnings && warnings.length > 0">
+                        <strong>Warnings:</strong>
+                        <ul data-bind="foreach: warnings" style="margin-bottom: 0;">
+                            <li data-bind="text: $data"></li>
+                        </ul>
+                    </div>
+
+                    <label><strong>Generated Header + First Resumed Lines:</strong></label>
+                    <pre class="printresume-code-preview" data-bind="text: $parent.previewCodeText"></pre>
+                </div>
+
+                <div class="printresume-safety-box">
+                    <strong><i class="fa fa-shield"></i> Pre-Flight Safety Checklist</strong>
+                    <ul>
+                        <li>Do <strong>NOT</strong> run <code>G28</code> manually — this file automatically homes <strong>X and Y only</strong> (<code>G28 X Y</code>).</li>
+                        <li>If you lifted Z manually after the halt, enter that exact height in <strong>Manual Z Lift (mm)</strong>.</li>
+                        <li>Wipe oozed filament from the nozzle tip and snip any blob left on the print surface.</li>
+                        <li>Watch the first 3 seconds as the nozzle lowers to the resume layer.</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
